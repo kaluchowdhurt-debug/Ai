@@ -48,15 +48,11 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.ui.theme.AgentEmerald
-import com.example.ui.theme.CodeHeaderSurface
-import com.example.ui.theme.CodeSurface
+import com.example.ui.theme.CodeLanguagePalette
 import com.example.ui.theme.CodeTextStyle
-import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.InkMuted
 import com.example.ui.theme.MonoBadgeStyle
-import com.example.ui.theme.StudioAmber
-import com.example.ui.theme.StudioCoral
-import com.example.ui.theme.StudioHairline
+import com.example.ui.theme.codePaletteForLanguage
 import kotlinx.coroutines.delay
 
 @Composable
@@ -71,7 +67,8 @@ fun LiveCodeCard(
     var copiedRecently by remember { mutableStateOf(false) }
     var showExpanded by remember { mutableStateOf(false) }
 
-    val highlighted = remember(code) { highlightCodeSyntax(code) }
+    val palette = remember(language) { codePaletteForLanguage(language) }
+    val highlighted = remember(code, palette) { highlightCodeSyntax(code, palette) }
     val lineCount = remember(code) { code.lines().size.coerceAtLeast(1) }
 
     LaunchedEffect(copiedRecently) {
@@ -85,58 +82,52 @@ fun LiveCodeCard(
         modifier = modifier
             .fillMaxWidth()
             .testTag("live_code_card"),
-        shape = RoundedCornerShape(14.dp),
-        color = CodeSurface,
-        border = BorderStroke(1.dp, StudioHairline)
+        shape = RoundedCornerShape(16.dp),
+        color = palette.cardSurface.copy(alpha = 0.94f),
+        border = BorderStroke(1.25.dp, palette.borderColor.copy(alpha = 0.72f))
     ) {
         Column {
-            // Desktop-style Electron window chrome bar
+            // Language-themed sleek program header bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(CodeHeaderSurface)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                    .background(palette.headerSurface)
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(
                         modifier = Modifier
-                            .size(8.dp)
+                            .size(9.dp)
                             .clip(CircleShape)
-                            .background(StudioCoral.copy(alpha = 0.85f))
+                            .background(palette.primaryAccent)
                     )
                     Spacer(Modifier.width(5.dp))
                     Box(
                         modifier = Modifier
-                            .size(8.dp)
+                            .size(7.dp)
                             .clip(CircleShape)
-                            .background(StudioAmber.copy(alpha = 0.85f))
-                    )
-                    Spacer(Modifier.width(5.dp))
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(AgentEmerald.copy(alpha = 0.85f))
+                            .background(palette.secondaryAccent.copy(alpha = 0.75f))
                     )
                     Spacer(Modifier.width(10.dp))
                     Surface(
-                        color = ElectricCyan.copy(alpha = 0.14f),
-                        shape = RoundedCornerShape(6.dp)
+                        color = palette.primaryAccent.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(6.dp),
+                        border = BorderStroke(0.75.dp, palette.primaryAccent.copy(alpha = 0.4f))
                     ) {
                         Text(
-                            text = language.uppercase(),
+                            text = palette.displayName,
                             style = MonoBadgeStyle,
-                            color = ElectricCyan,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                            color = palette.primaryAccent,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.5.dp)
                         )
                     }
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = if (isStreamingOpen) "streaming…" else "$lineCount ln",
+                        text = if (isStreamingOpen) "writing…" else "$lineCount ln",
                         style = MonoBadgeStyle,
-                        color = InkMuted
+                        color = palette.secondaryAccent.copy(alpha = 0.75f)
                     )
                 }
 
@@ -154,7 +145,7 @@ fun LiveCodeCard(
                         Icon(
                             imageVector = if (copiedRecently) Icons.Rounded.Check else Icons.Outlined.ContentCopy,
                             contentDescription = stringResource(R.string.action_copy_code),
-                            tint = if (copiedRecently) AgentEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                            tint = if (copiedRecently) AgentEmerald else palette.primaryAccent,
                             modifier = Modifier.size(18.dp)
                         )
                     }
@@ -167,14 +158,14 @@ fun LiveCodeCard(
                         Icon(
                             imageVector = Icons.Outlined.OpenInFull,
                             contentDescription = stringResource(R.string.action_expand_code),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            tint = palette.secondaryAccent,
                             modifier = Modifier.size(18.dp)
                         )
                     }
                 }
             }
 
-            HorizontalDivider(color = StudioHairline, thickness = 1.dp)
+            HorizontalDivider(color = palette.borderColor.copy(alpha = 0.4f), thickness = 1.dp)
 
             Row(
                 modifier = Modifier
@@ -182,14 +173,13 @@ fun LiveCodeCard(
                     .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 12.dp, vertical = 12.dp)
             ) {
-                // Line gutter
                 val lineNumbers = remember(lineCount) {
                     (1..lineCount).joinToString("\n")
                 }
                 Text(
                     text = lineNumbers,
                     style = CodeTextStyle,
-                    color = InkMuted.copy(alpha = 0.65f),
+                    color = palette.primaryAccent.copy(alpha = 0.42f),
                     modifier = Modifier.padding(end = 12.dp)
                 )
                 SelectionContainer {
@@ -204,7 +194,7 @@ fun LiveCodeCard(
 
     if (showExpanded) {
         ExpandedCodeSheet(
-            language = language,
+            palette = palette,
             code = code,
             highlighted = highlighted,
             onCopy = {
@@ -219,7 +209,7 @@ fun LiveCodeCard(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ExpandedCodeSheet(
-    language: String,
+    palette: CodeLanguagePalette,
     code: String,
     highlighted: AnnotatedString,
     onCopy: () -> Unit,
@@ -229,7 +219,7 @@ private fun ExpandedCodeSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = CodeSurface,
+        containerColor = palette.cardSurface,
         dragHandle = null
     ) {
         Column(
@@ -240,26 +230,26 @@ private fun ExpandedCodeSheet(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(CodeHeaderSurface)
+                    .background(palette.headerSurface)
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = "Code Inspector",
+                        text = "Program View",
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Spacer(Modifier.width(10.dp))
                     Surface(
-                        color = ElectricCyan.copy(alpha = 0.16f),
+                        color = palette.primaryAccent.copy(alpha = 0.16f),
                         shape = RoundedCornerShape(6.dp)
                     ) {
                         Text(
-                            text = language.uppercase(),
+                            text = palette.displayName,
                             style = MonoBadgeStyle,
-                            color = ElectricCyan,
+                            color = palette.primaryAccent,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                         )
                     }
@@ -269,19 +259,19 @@ private fun ExpandedCodeSheet(
                         Icon(
                             imageVector = Icons.Outlined.ContentCopy,
                             contentDescription = stringResource(R.string.action_copy_code),
-                            tint = ElectricCyan
+                            tint = palette.primaryAccent
                         )
                     }
                     IconButton(onClick = onDismiss) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
                             contentDescription = "Close code inspector",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            tint = InkMuted
                         )
                     }
                 }
             }
-            HorizontalDivider(color = StudioHairline)
+            HorizontalDivider(color = palette.borderColor.copy(alpha = 0.45f))
             Box(
                 modifier = Modifier
                     .fillMaxWidth()

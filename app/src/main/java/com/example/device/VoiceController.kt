@@ -200,8 +200,8 @@ class VoiceController(
             st.speakingMessageId == null &&
             pendingGreetingText == null
         ) {
-            // Enter 100% silent VAD standby on idle resume so NO repeated beep ever plays
-            scheduleSilentVadStandby(delayMs = 500L)
+            // Instant 100% silent VAD standby on idle resume so mic feels permanently ON with zero beeps
+            scheduleSilentVadStandby(delayMs = 120L)
         }
     }
 
@@ -211,10 +211,10 @@ class VoiceController(
     }
 
     /**
-     * Schedules a single immediate SpeechRecognizer turn ONLY right after Electron finishes
-     * speaking its greeting or reply, so the user hears at most ONE mic-ready cue per turn.
+     * Schedules an immediate SpeechRecognizer turn right after Electron finishes speaking
+     * so the mic opens right away with minimal delay.
      */
-    private fun scheduleSinglePostSpeechListen(delayMs: Long = 650L) {
+    private fun scheduleSinglePostSpeechListen(delayMs: Long = 160L) {
         cancelScheduledAction()
         stopSilentVadStandby()
         if (!continuousListeningActive || isAgentBusy || !_state.value.handsFreeEnabled) return
@@ -238,9 +238,9 @@ class VoiceController(
 
     /**
      * Enters 100% SILENT AudioRecord Voice Activity Detection standby.
-     * Never plays any Android mic chime — stays silent indefinitely until the user actually speaks.
+     * Never plays any Android mic chime — stays silently armed at all times and wakes in ~40ms when you speak.
      */
-    private fun scheduleSilentVadStandby(delayMs: Long = 450L) {
+    private fun scheduleSilentVadStandby(delayMs: Long = 100L) {
         cancelScheduledAction()
         if (!continuousListeningActive || isAgentBusy || !_state.value.handsFreeEnabled) return
         val runnable = Runnable {
@@ -286,7 +286,7 @@ class VoiceController(
                 return@Thread
             }
 
-            val chunkSize = (sampleRate / 25).coerceAtLeast(640) // ~40ms analysis window
+            val chunkSize = (sampleRate / 50).coerceAtLeast(320) // Fast ~20ms analysis window
             val bufferSize = maxOf(minBuf * 2, chunkSize * 4)
 
             val recorder = try {
@@ -312,7 +312,7 @@ class VoiceController(
             }
 
             val pcm = ShortArray(chunkSize)
-            var noiseFloor = 450.0
+            var noiseFloor = 220.0
             var calibratedFrames = 0
             var speechStreak = 0
             var speechDetected = false
@@ -328,7 +328,7 @@ class VoiceController(
                 ) {
                     val read = recorder.read(pcm, 0, pcm.size)
                     if (read <= 0) {
-                        Thread.sleep(30L)
+                        Thread.sleep(15L)
                         continue
                     }
 
@@ -339,31 +339,30 @@ class VoiceController(
                     }
                     val rms = sqrt(sumSq / read)
 
-                    // Smoothly adapt background ambient noise floor during quiet frames
-                    if (calibratedFrames < 10) {
-                        noiseFloor = if (calibratedFrames == 0) rms else (noiseFloor * 0.7 + rms * 0.3)
+                    // Ultra-fast 60ms ambient noise calibration
+                    if (calibratedFrames < 3) {
+                        noiseFloor = if (calibratedFrames == 0) rms else (noiseFloor * 0.65 + rms * 0.35)
                         calibratedFrames++
                         continue
                     }
 
-                    // Gentle orb reactivity even during silent standby
-                    val subtleLevel = ((rms - noiseFloor) / 2800.0).toFloat().coerceIn(0f, 0.35f)
-                    if (subtleLevel > 0.03f || _state.value.audioLevel > 0.03f) {
+                    // Smooth orb reactivity even during silent standby
+                    val subtleLevel = ((rms - noiseFloor) / 1800.0).toFloat().coerceIn(0f, 0.42f)
+                    if (subtleLevel > 0.02f || _state.value.audioLevel > 0.02f) {
                         _state.value = _state.value.copy(audioLevel = subtleLevel)
                     }
 
-                    val threshold = maxOf(1050.0, noiseFloor * 2.75).coerceAtMost(4200.0)
+                    val threshold = maxOf(320.0, noiseFloor * 1.95).coerceAtMost(2400.0)
                     val sinceTimeout = System.currentTimeMillis() - lastSilentTimeoutAtMs
-                    if (rms > threshold && sinceTimeout > 1600L) {
+                    if (rms > threshold && sinceTimeout > 200L) {
                         speechStreak++
-                        if (speechStreak >= 3) {
+                        if (speechStreak >= 2) {
                             speechDetected = true
                             break
                         }
                     } else {
                         speechStreak = (speechStreak - 1).coerceAtLeast(0)
-                        // Slowly track gradual room noise changes
-                        noiseFloor = (noiseFloor * 0.96 + rms * 0.04).coerceIn(180.0, 2000.0)
+                        noiseFloor = (noiseFloor * 0.95 + rms * 0.05).coerceIn(120.0, 1400.0)
                     }
                 }
             } catch (_: Exception) {
@@ -512,8 +511,8 @@ class VoiceController(
         }
 
         if (triggerAutoListen && !manualStopRequested && _state.value.handsFreeEnabled) {
-            // Open mic ONCE right after speech finishes; if user stays silent, drop to silent VAD standby
-            scheduleSinglePostSpeechListen(delayMs = 680L)
+            // Instant mic hand-off right after speech completes
+            scheduleSinglePostSpeechListen(delayMs = 150L)
         }
     }
 
@@ -524,7 +523,7 @@ class VoiceController(
                 activeFinalUtteranceId = null
                 _state.value = _state.value.copy(isSpeakingGreeting = false)
                 if (triggerAutoListen && !manualStopRequested && _state.value.handsFreeEnabled) {
-                    scheduleSinglePostSpeechListen(delayMs = 650L)
+                    scheduleSinglePostSpeechListen(delayMs = 150L)
                 }
             }
         }
@@ -771,10 +770,9 @@ class VoiceController(
                 )
                 restoreAllMutedStreamsImmediately()
 
-                // CRITICAL: NEVER restart SpeechRecognizer in a beeping loop!
-                // Switch to 100% silent AudioRecord VAD standby until user actually speaks.
+                // Switch immediately into 100% silent AudioRecord VAD standby so mic stays armed at all times with zero beeps
                 if (canEnterSilentStandby) {
-                    scheduleSilentVadStandby(delayMs = 600L)
+                    scheduleSilentVadStandby(delayMs = 100L)
                 }
             }
 
@@ -797,7 +795,7 @@ class VoiceController(
                     onFinalTranscript(best)
                 } else if (continuousListeningActive && !isAgentBusy && _state.value.handsFreeEnabled) {
                     lastSilentTimeoutAtMs = System.currentTimeMillis()
-                    scheduleSilentVadStandby(delayMs = 600L)
+                    scheduleSilentVadStandby(delayMs = 100L)
                 }
             }
 
@@ -826,9 +824,9 @@ class VoiceController(
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2600L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 8000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3200L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2400L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 30000L)
         }
         recognizer.startListening(intent)
     }

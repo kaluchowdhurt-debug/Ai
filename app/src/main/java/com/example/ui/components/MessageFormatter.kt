@@ -5,15 +5,14 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import com.example.ui.theme.CodeLanguagePalette
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.StudioHighestSlate
 import com.example.ui.theme.SyntaxComment
-import com.example.ui.theme.SyntaxKeyword
 import com.example.ui.theme.SyntaxNumber
 import com.example.ui.theme.SyntaxPlain
-import com.example.ui.theme.SyntaxString
-import com.example.ui.theme.SyntaxType
+import com.example.ui.theme.codePaletteForLanguage
 
 sealed interface MessageSegment {
     data class Prose(val text: String) : MessageSegment
@@ -67,23 +66,49 @@ fun parseMessageSegments(rawText: String): List<MessageSegment> {
 }
 
 private val CODE_KEYWORDS = setOf(
-    "fun", "val", "var", "class", "object", "interface", "data", "sealed",
-    "return", "if", "else", "when", "for", "while", "try", "catch", "finally",
-    "import", "package", "private", "public", "override", "suspend", "true", "false", "null",
-    "def", "async", "await", "const", "let", "function", "export", "from", "new",
-    "SELECT", "FROM", "WHERE", "INSERT", "UPDATE", "DELETE", "CREATE", "TABLE", "ORDER", "BY"
+    // Kotlin / Java / Swift / C# / Dart
+    "fun", "val", "var", "class", "object", "interface", "data", "sealed", "enum", "struct",
+    "return", "if", "else", "when", "switch", "case", "default", "break", "continue",
+    "for", "while", "do", "try", "catch", "finally", "throw", "throws",
+    "import", "package", "private", "public", "protected", "internal", "static", "final",
+    "abstract", "override", "suspend", "extends", "implements", "this", "super", "new",
+    "void", "int", "long", "float", "double", "char", "bool", "boolean", "byte", "short",
+    "true", "false", "null", "nil", "nullptr",
+    // C / C++
+    "include", "define", "using", "namespace", "std", "cout", "cin", "endl", "printf", "scanf",
+    "template", "typename", "virtual", "const", "constexpr", "auto", "sizeof", "typedef",
+    // Python
+    "def", "lambda", "elif", "pass", "yield", "with", "as", "in", "not", "and", "or", "is",
+    "from", "None", "True", "False", "self", "print", "range", "len",
+    // JS / TS / Rust / Go / PHP
+    "async", "await", "let", "function", "export", "typeof", "instanceof",
+    "fn", "mut", "pub", "match", "impl", "trait", "mod", "use", "crate",
+    "func", "defer", "go", "chan", "map", "echo",
+    // SQL
+    "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET",
+    "DELETE", "CREATE", "TABLE", "ALTER", "DROP", "JOIN", "LEFT", "INNER", "ON",
+    "GROUP", "ORDER", "BY", "LIMIT", "AS", "AND", "OR"
 )
 
 private val TOKEN_REGEX = Regex(
-    "(//[^\\n]*|#[^\\n]*|/\\*[\\s\\S]*?\\*/)|" +
-        "(\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*')|" +
-        "(@[A-Za-z_][A-Za-z0-9_]*)|" +
+    "(//[^\\n]*|#(?:!|[^\\n]*)|/\\*[\\s\\S]*?\\*/|<!--([\\s\\S]*?)-->)|" +
+        "(\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'|`(?:\\\\.|[^`\\\\])*`)|" +
+        "(@[A-Za-z_][A-Za-z0-9_]*|#include|#define)|" +
         "(\\b\\d+(?:\\.\\d+)?\\b)|" +
+        "(</?[A-Za-z][A-Za-z0-9:-]*)|" +
         "(\\b[A-Z][A-Za-z0-9_]*\\b)|" +
         "(\\b[A-Za-z_][A-Za-z0-9_]*\\b)"
 )
 
-fun highlightCodeSyntax(code: String): AnnotatedString = buildAnnotatedString {
+fun highlightCodeSyntax(
+    code: String,
+    language: String = "code"
+): AnnotatedString = highlightCodeSyntax(code, codePaletteForLanguage(language))
+
+fun highlightCodeSyntax(
+    code: String,
+    palette: CodeLanguagePalette
+): AnnotatedString = buildAnnotatedString {
     append(code)
     addStyle(SpanStyle(color = SyntaxPlain), 0, code.length)
 
@@ -92,16 +117,18 @@ fun highlightCodeSyntax(code: String): AnnotatedString = buildAnnotatedString {
         val end = match.range.last + 1
         val value = match.value
         val color: Color? = when {
+            match.groups[3] != null -> palette.secondaryAccent
             match.groups[1] != null -> SyntaxComment
-            match.groups[2] != null -> SyntaxString
-            match.groups[3] != null -> ElectricCyan
+            match.groups[2] != null -> palette.stringColor
             match.groups[4] != null -> SyntaxNumber
-            value in CODE_KEYWORDS -> SyntaxKeyword
-            match.groups[5] != null -> SyntaxType
+            match.groups[5] != null -> palette.primaryAccent
+            value in CODE_KEYWORDS -> palette.keywordColor
+            match.groups[6] != null -> palette.typeColor
             else -> null
         }
         if (color != null) {
-            val weight = if (value in CODE_KEYWORDS) FontWeight.SemiBold else FontWeight.Normal
+            val isBold = value in CODE_KEYWORDS || match.groups[3] != null || match.groups[5] != null
+            val weight = if (isBold) FontWeight.SemiBold else FontWeight.Normal
             addStyle(SpanStyle(color = color, fontWeight = weight), start, end)
         }
     }
