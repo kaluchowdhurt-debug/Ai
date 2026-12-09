@@ -20,13 +20,14 @@ fun configureAppCheck(context: Context, intent: Intent?) {
         val appContext = context.applicationContext
         val firebaseApp = if (FirebaseApp.getApps(appContext).isEmpty()) {
             FirebaseApp.initializeApp(appContext)
+                ?: FirebaseRuntimeConfig.initializeFromSavedConfig(appContext)
         } else {
             FirebaseApp.getInstance()
         }
         if (firebaseApp == null) {
             Log.e(
                 TAG,
-                "FirebaseApp could not be initialized. Ensure app/google-services.json is present in the build."
+                "FirebaseApp could not be initialized. Ensure app/google-services.json is present in the build or imported."
             )
             return
         }

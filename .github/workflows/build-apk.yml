@@ -3,6 +3,11 @@ name: Build Electron AI APK
 on:
   push:
   workflow_dispatch:
+    inputs:
+      google_services_json:
+        description: "Optional: Paste app/google-services.json (raw JSON or Base64) if not stored in Secrets"
+        required: false
+        type: string
 
 jobs:
   build-debug-apk:
@@ -32,18 +37,18 @@ jobs:
 
       - name: Verify or restore Firebase google-services.json
         env:
-          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          GOOGLE_SERVICES_JSON: ${{ inputs.google_services_json || secrets.GOOGLE_SERVICES_JSON }}
         run: |
           if [ -f app/google-services.json ]; then
             echo "Found app/google-services.json in repository."
           elif [ -n "$GOOGLE_SERVICES_JSON" ]; then
-            echo "Restoring app/google-services.json from GitHub Secret..."
+            echo "Restoring app/google-services.json from workflow input or GitHub Secret..."
             case "$GOOGLE_SERVICES_JSON" in
               \{*) printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json ;;
               *) printf '%s' "$GOOGLE_SERVICES_JSON" | base64 -d > app/google-services.json ;;
             esac
           else
-            echo "::warning::app/google-services.json is missing! Add app/google-services.json to the repo or set the GOOGLE_SERVICES_JSON GitHub Secret so Firebase AI initializes on device."
+            echo "::warning::app/google-services.json is missing! Add GOOGLE_SERVICES_JSON in GitHub Secrets, paste it in Run Workflow, or import google-services.json inside Electron AI."
           fi
 
       - name: Restore debug signing keystore

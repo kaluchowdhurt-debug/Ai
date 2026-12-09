@@ -119,6 +119,8 @@ fun AgentChatPane(
     onSend: () -> Unit,
     onRetry: () -> Unit,
     onDismissError: () -> Unit,
+    onImportFirebaseConfig: () -> Unit,
+    onTapCore: () -> Unit,
     onPickPhoto: () -> Unit,
     onPickFile: () -> Unit,
     onCapturePhoto: () -> Unit,
@@ -174,10 +176,11 @@ fun AgentChatPane(
             contentAlignment = Alignment.Center
         ) {
             if (messages.isEmpty() && streamState is AgentStreamState.Idle && !hasLiveSpokenPreview) {
-                // Pure, distraction-free 3D Electron Core centerpiece — always active without tapping
+                // Pure, distraction-free 3D Electron Core centerpiece — tap anytime or just speak hands-free
                 ElectronCoreHeroStage(
                     coreMode = coreMode,
                     voiceState = voiceState,
+                    onTapCore = onTapCore,
                     modifier = Modifier
                         .widthIn(max = 640.dp)
                         .fillMaxSize()
@@ -248,6 +251,8 @@ fun AgentChatPane(
                                 AgentErrorBanner(
                                     message = streamState.message,
                                     canRetry = !streamState.retryPrompt.isNullOrBlank(),
+                                    isMissingFirebaseConfig = streamState.isMissingFirebaseConfig,
+                                    onImportFirebaseConfig = onImportFirebaseConfig,
                                     onRetry = onRetry,
                                     onDismiss = onDismissError
                                 )
@@ -304,6 +309,7 @@ fun AgentChatPane(
 private fun ElectronCoreHeroStage(
     coreMode: ElectronCoreMode,
     voiceState: VoiceUiState,
+    onTapCore: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Box(
@@ -313,8 +319,8 @@ private fun ElectronCoreHeroStage(
         Electron3DCore(
             mode = coreMode,
             audioLevel = voiceState.audioLevel,
-            interactive = false,
-            onTapCore = null,
+            interactive = true,
+            onTapCore = onTapCore,
             modifier = Modifier
                 .fillMaxWidth(0.88f)
                 .widthIn(max = 340.dp)
@@ -612,6 +618,8 @@ private fun StreamingAgentCard(
 private fun AgentErrorBanner(
     message: String,
     canRetry: Boolean,
+    isMissingFirebaseConfig: Boolean,
+    onImportFirebaseConfig: () -> Unit,
     onRetry: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -629,6 +637,21 @@ private fun AgentErrorBanner(
             )
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (isMissingFirebaseConfig) {
+                    TextButton(
+                        onClick = onImportFirebaseConfig,
+                        modifier = Modifier.testTag("import_firebase_config_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Description,
+                            contentDescription = null,
+                            tint = ElectricCyan,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Import Config", color = ElectricCyan)
+                    }
+                }
                 if (canRetry) {
                     TextButton(onClick = onRetry) {
                         Icon(

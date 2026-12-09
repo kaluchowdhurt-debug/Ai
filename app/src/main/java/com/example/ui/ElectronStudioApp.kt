@@ -171,6 +171,20 @@ fun ElectronStudioApp(
         filePickerLauncher.launch(arrayOf("*/*"))
     }
 
+    // Zero-permission google-services.json importer for externally built APKs
+    val firebaseConfigPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            viewModel.importFirebaseConfig(uri, autoSpeak = true)
+        }
+    }
+
+    val launchFirebaseConfigPicker = {
+        skipNextReturnGreeting = true
+        firebaseConfigPickerLauncher.launch(arrayOf("application/json", "*/*"))
+    }
+
     // Camera TakePicture launcher + runtime permission
     var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
     val cameraCaptureLauncher = rememberLauncherForActivityResult(
@@ -493,6 +507,8 @@ fun ElectronStudioApp(
                                 viewModel.retryLastError(autoSpeak = voiceState.autoSpeakEnabled)
                             },
                             onDismissError = viewModel::dismissStreamError,
+                            onImportFirebaseConfig = launchFirebaseConfigPicker,
+                            onTapCore = { voiceController.triggerManualListen() },
                             onPickPhoto = launchPhotoPicker,
                             onPickFile = launchFilePicker,
                             onCapturePhoto = launchCamera,

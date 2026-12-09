@@ -8,6 +8,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.AgentAiRepository
 import com.example.ai.ChatTurnInput
+import com.example.ai.FirebaseRuntimeConfig
 import com.example.data.AgentMemoryEntity
 import com.example.data.ChatMessageEntity
 import com.example.data.ChatSessionEntity
@@ -53,7 +54,11 @@ sealed interface AgentStreamState {
     data object Idle : AgentStreamState
     data object Thinking : AgentStreamState
     data class Streaming(val partialText: String) : AgentStreamState
-    data class Error(val message: String, val retryPrompt: String?) : AgentStreamState
+    data class Error(
+        val message: String,
+        val retryPrompt: String?,
+        val isMissingFirebaseConfig: Boolean = false
+    ) : AgentStreamState
 }
 
 sealed interface PlanGenState {
@@ -177,13 +182,22 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
             val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
 
             val result = try {
-                aiRepository.generateFreshMemoryGreeting(
-                    frontCameraFrame = frontCameraFrame,
-                    memories = savedMemories.map { it.fact },
-                    recentUserTopics = recentUserTopics,
-                    previousGreetings = recentSpokenGreetings.toList(),
-                    hourOfDay = hour
-                )
+                if (!ensureFirebaseInitialized()) {
+                    val fallbackHonorific = _currentHonorific.value
+                    com.example.ai.GreetingResult(
+                        honorific = fallbackHonorific,
+                        greeting = pickFallbackGreeting(fallbackHonorific, savedMemories, recentUserTopics),
+                        faceDetected = false
+                    )
+                } else {
+                    aiRepository.generateFreshMemoryGreeting(
+                        frontCameraFrame = frontCameraFrame,
+                        memories = savedMemories.map { it.fact },
+                        recentUserTopics = recentUserTopics,
+                        previousGreetings = recentSpokenGreetings.toList(),
+                        hourOfDay = hour
+                    )
+                }
             } catch (e: CancellationException) {
                 frontCameraFrame?.recycle()
                 _isPreparingGreeting.value = false
@@ -402,10 +416,31 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
         val appContext = getApplication<Application>().applicationContext
         if (FirebaseApp.getApps(appContext).isNotEmpty()) return true
         return try {
-            FirebaseApp.initializeApp(appContext) != null
+            (FirebaseApp.initializeApp(appContext)
+                ?: FirebaseRuntimeConfig.initializeFromSavedConfig(appContext)) != null
         } catch (e: Exception) {
             Log.e(TAG, "Firebase initialization check failed", e)
             false
+        }
+    }
+
+    fun importFirebaseConfig(uri: Uri, autoSpeak: Boolean = true) {
+        viewModelScope.launch {
+            val result = FirebaseRuntimeConfig.importFromUri(getApplication(), uri)
+            result.onSuccess { projectId ->
+                _events.tryEmit(WorkspaceEvent.Toast("Electron AI connected ($projectId)"))
+                val currentErr = _streamState.value as? AgentStreamState.Error
+                val retryPrompt = currentErr?.retryPrompt
+                _streamState.value = AgentStreamState.Idle
+                if (!retryPrompt.isNullOrBlank()) {
+                    _composerText.value = retryPrompt
+                    sendCurrentMessage(autoSpeak = autoSpeak)
+                }
+            }.onFailure { err ->
+                _events.tryEmit(
+                    WorkspaceEvent.Toast(err.localizedMessage ?: "Invalid google-services.json file")
+                )
+            }
         }
     }
 
@@ -437,8 +472,9 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
             try {
                 if (!ensureFirebaseInitialized()) {
                     _streamState.value = AgentStreamState.Error(
-                        message = "Firebase config (app/google-services.json) is missing in this APK build. Rebuild from AI Studio Settings -> Generate APK or add GOOGLE_SERVICES_JSON in GitHub Secrets.",
-                        retryPrompt = promptText.ifBlank { null }
+                        message = "Firebase config (app/google-services.json) is missing in this APK build. Tap 'Import Config' below to load google-services.json, or build via AI Studio Settings -> Generate APK.",
+                        retryPrompt = promptText.ifBlank { null },
+                        isMissingFirebaseConfig = true
                     )
                     return@launch
                 }
@@ -598,6 +634,12 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
                 _activeSection.value = WorkspaceSection.PLANNER
             }
             try {
+                if (!ensureFirebaseInitialized()) {
+                    _planGenState.value = PlanGenState.Error(
+                        "Firebase config (google-services.json) is missing in this APK build."
+                    )
+                    return@launch
+                }
                 val plan = aiRepository.generateStructuredPlan(cleanGoal)
                 workspaceRepository.createTaskPlan(
                     title = plan.title,
