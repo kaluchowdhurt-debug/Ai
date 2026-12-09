@@ -1,0 +1,633 @@
+package com.example.ui
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.R
+import com.example.device.CameraCaptureHelper
+import com.example.device.FrontCameraSnapshotHelper
+import com.example.device.VoiceCommandParser
+import com.example.device.VoiceController
+import com.example.device.VoiceUiCommand
+import com.example.ui.screens.AgentChatPane
+import com.example.ui.screens.PlannerNotesPane
+import com.example.ui.screens.WorkflowsPane
+import com.example.ui.screens.WorkspaceSidebarContent
+import com.example.ui.theme.AgentEmerald
+import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.MonoBadgeStyle
+import com.example.ui.theme.StudioHairline
+import com.example.ui.theme.StudioObsidian
+import kotlinx.coroutines.launch
+
+@Composable
+fun ElectronStudioApp(
+    viewModel: ElectronViewModel = viewModel()
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+
+    val activeSection by viewModel.activeSection.collectAsStateWithLifecycle()
+    val activeSessionId by viewModel.activeSessionId.collectAsStateWithLifecycle()
+    val sessions by viewModel.sessions.collectAsStateWithLifecycle()
+    val messages by viewModel.activeMessages.collectAsStateWithLifecycle()
+    val plans by viewModel.plans.collectAsStateWithLifecycle()
+    val notes by viewModel.notes.collectAsStateWithLifecycle()
+    val workflows by viewModel.workflows.collectAsStateWithLifecycle()
+    val composerText by viewModel.composerText.collectAsStateWithLifecycle()
+    val pendingImageUri by viewModel.pendingImageUri.collectAsStateWithLifecycle()
+    val activeWorkflow by viewModel.activeWorkflow.collectAsStateWithLifecycle()
+    val commandDockMode by viewModel.commandDockMode.collectAsStateWithLifecycle()
+    val streamState by viewModel.streamState.collectAsStateWithLifecycle()
+    val planGenState by viewModel.planGenState.collectAsStateWithLifecycle()
+    val pendingGreeting by viewModel.pendingGreeting.collectAsStateWithLifecycle()
+    val currentHonorific by viewModel.currentHonorific.collectAsStateWithLifecycle()
+    val faceVerified by viewModel.faceVerified.collectAsStateWithLifecycle()
+    val isPreparingGreeting by viewModel.isPreparingGreeting.collectAsStateWithLifecycle()
+
+    val latestSection by rememberUpdatedState(activeSection)
+    val latestHonorific by rememberUpdatedState(currentHonorific)
+    val latestDockVisible by rememberUpdatedState(
+        commandDockMode != CommandDockMode.HIDDEN || pendingImageUri != null || activeWorkflow != null
+    )
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    var showWorkflowPicker by remember { mutableStateOf(false) }
+    var isAppInForeground by remember { mutableStateOf(false) }
+    var skipNextReturnGreeting by remember { mutableStateOf(false) }
+    var hasAudioPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    var voiceControllerRef by remember { mutableStateOf<VoiceController?>(null) }
+
+    // Zero-permission Photo Picker
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            viewModel.attachImage(uri)
+            voiceControllerRef?.speakQuickConfirmation(
+                "Photo attach ho gaya hai $latestHonorific, boliye iske baare mein kya jaanna hai?"
+            )
+        }
+    }
+
+    val launchPhotoPicker = {
+        skipNextReturnGreeting = true
+        photoPickerLauncher.launch(
+            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+        )
+    }
+
+    // Camera TakePicture launcher + runtime permission
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    val cameraCaptureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        if (success && pendingCameraUri != null) {
+            viewModel.attachImage(pendingCameraUri)
+            voiceControllerRef?.speakQuickConfirmation(
+                "Photo capture ho gaya hai $latestHonorific, boliye iske baare mein kya jaanna hai?"
+            )
+        }
+    }
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            val uri = CameraCaptureHelper.createTempImageUri(context)
+            pendingCameraUri = uri
+            skipNextReturnGreeting = true
+            cameraCaptureLauncher.launch(uri)
+        } else {
+            scope.launch {
+                snackbarHostState.showSnackbar(context.getString(R.string.permission_camera_denied))
+            }
+        }
+    }
+
+    val launchCamera = {
+        val hasPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasPerm) {
+            val uri = CameraCaptureHelper.createTempImageUri(context)
+            pendingCameraUri = uri
+            skipNextReturnGreeting = true
+            cameraCaptureLauncher.launch(uri)
+        } else {
+            skipNextReturnGreeting = true
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    val latestLaunchPhotoPicker by rememberUpdatedState(launchPhotoPicker)
+    val latestLaunchCamera by rememberUpdatedState(launchCamera)
+
+    val voiceController = remember(context) {
+        VoiceController(
+            context = context,
+            onFinalTranscript = { transcript ->
+                when (VoiceCommandParser.parse(transcript, isDockCurrentlyVisible = latestDockVisible)) {
+                    VoiceUiCommand.OpenTextComposer -> {
+                        viewModel.setCommandDockMode(CommandDockMode.TEXT_INPUT)
+                        voiceControllerRef?.speakQuickConfirmation(
+                            "Ji $latestHonorific, text box open kar diya hai, aap likh sakte hain."
+                        )
+                    }
+
+                    VoiceUiCommand.OpenPhotoUpload -> {
+                        viewModel.setCommandDockMode(CommandDockMode.MEDIA_UPLOAD)
+                        latestLaunchPhotoPicker()
+                    }
+
+                    VoiceUiCommand.OpenCameraCapture -> {
+                        viewModel.setCommandDockMode(CommandDockMode.MEDIA_UPLOAD)
+                        latestLaunchCamera()
+                    }
+
+                    VoiceUiCommand.OpenWorkflows -> {
+                        showWorkflowPicker = true
+                        voiceControllerRef?.speakQuickConfirmation(
+                            "Ji $latestHonorific, workflows open kar diye hain."
+                        )
+                    }
+
+                    VoiceUiCommand.HideActiveDock -> {
+                        viewModel.hideCommandDock()
+                        voiceControllerRef?.speakQuickConfirmation(
+                            "Ji $latestHonorific, hide kar diya hai."
+                        )
+                    }
+
+                    null -> {
+                        viewModel.submitVoiceQuery(transcript)
+                    }
+                }
+            },
+            onSpeechFinishedForAutoListen = {
+                val hasAudio = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                if (hasAudio && latestSection == WorkspaceSection.CHAT) {
+                    voiceControllerRef?.startListening(silentOnNoMatch = true)
+                }
+            }
+        ).also { voiceControllerRef = it }
+    }
+    DisposableEffect(voiceController) {
+        onDispose { voiceController.release() }
+    }
+    val voiceState by voiceController.state.collectAsStateWithLifecycle()
+
+    val isAgentBusy = streamState is AgentStreamState.Thinking ||
+        streamState is AgentStreamState.Streaming ||
+        isPreparingGreeting
+
+    // Keep Electron continuously awake & listening like a human whenever in foreground on Chat
+    LaunchedEffect(
+        isAppInForeground,
+        hasAudioPermission,
+        activeSection,
+        isAgentBusy,
+        voiceState.handsFreeEnabled
+    ) {
+        val shouldListenContinuously = isAppInForeground &&
+            hasAudioPermission &&
+            activeSection == WorkspaceSection.CHAT &&
+            voiceState.handsFreeEnabled
+        voiceController.setContinuousListeningMode(
+            active = shouldListenContinuously,
+            agentBusy = isAgentBusy
+        )
+    }
+
+    val triggerEntryGreetingWithCamera: (Boolean) -> Unit = { force ->
+        scope.launch {
+            viewModel.markPreparingGreeting()
+            val frame = FrontCameraSnapshotHelper.captureSingleFrame(context, lifecycleOwner)
+            viewModel.requestDynamicEntryGreeting(frontCameraFrame = frame, force = force)
+        }
+    }
+
+    var askedStartupPermissions by remember { mutableStateOf(false) }
+    val startupPermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        hasAudioPermission = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        triggerEntryGreetingWithCamera(true)
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> {
+                    isAppInForeground = true
+                    val hasAudio = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    hasAudioPermission = hasAudio
+                    val hasCamera = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.CAMERA
+                    ) == PackageManager.PERMISSION_GRANTED
+
+                    if (skipNextReturnGreeting) {
+                        skipNextReturnGreeting = false
+                    } else if (!askedStartupPermissions && (!hasAudio || !hasCamera)) {
+                        askedStartupPermissions = true
+                        val missing = buildList {
+                            if (!hasAudio) add(Manifest.permission.RECORD_AUDIO)
+                            if (!hasCamera) add(Manifest.permission.CAMERA)
+                        }.toTypedArray()
+                        startupPermissionsLauncher.launch(missing)
+                    } else {
+                        triggerEntryGreetingWithCamera(false)
+                    }
+                }
+
+                Lifecycle.Event.ON_STOP -> {
+                    isAppInForeground = false
+                    voiceController.setContinuousListeningMode(active = false, agentBusy = false)
+                }
+
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(voiceState.statusNotice) {
+        val notice = voiceState.statusNotice
+        if (!notice.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(notice)
+            voiceController.clearNotice()
+        }
+    }
+
+    LaunchedEffect(pendingGreeting) {
+        val greeting = pendingGreeting
+        if (greeting != null) {
+            voiceController.speakGreeting(greeting.second)
+            viewModel.consumePendingGreeting()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.events.collect { event ->
+            when (event) {
+                is WorkspaceEvent.Toast -> snackbarHostState.showSnackbar(event.message)
+                is WorkspaceEvent.SpeakAgentReply -> voiceController.speakMessage(event.messageId, event.text)
+            }
+        }
+    }
+
+    // Handle Android back button for drawer, visible command dock, and secondary workspaces
+    BackHandler(
+        enabled = drawerState.isOpen ||
+            activeSection != WorkspaceSection.CHAT ||
+            commandDockMode != CommandDockMode.HIDDEN
+    ) {
+        if (drawerState.isOpen) {
+            scope.launch { drawerState.close() }
+        } else if (commandDockMode != CommandDockMode.HIDDEN) {
+            viewModel.hideCommandDock()
+        } else if (activeSection != WorkspaceSection.CHAT) {
+            viewModel.selectSection(WorkspaceSection.CHAT)
+        }
+    }
+
+    val activeSessionTitle = remember(sessions, activeSessionId) {
+        sessions.firstOrNull { it.id == activeSessionId }?.title
+    }
+
+    val headerTitle = when (activeSection) {
+        WorkspaceSection.CHAT -> activeSessionTitle ?: "Electron Studio"
+        WorkspaceSection.PLANNER -> stringResource(R.string.nav_planner)
+        WorkspaceSection.WORKFLOWS -> stringResource(R.string.nav_workflows)
+    }
+
+    val sidebarComposable: @Composable (Boolean) -> Unit = { closeDrawerOnAction ->
+        WorkspaceSidebarContent(
+            activeSection = activeSection,
+            activeSessionId = activeSessionId,
+            sessions = sessions,
+            planCount = plans.size,
+            noteCount = notes.size,
+            workflowCount = workflows.size,
+            autoSpeakEnabled = voiceState.autoSpeakEnabled,
+            handsFreeEnabled = voiceState.handsFreeEnabled,
+            onSelectSection = { section ->
+                viewModel.selectSection(section)
+                if (closeDrawerOnAction) scope.launch { drawerState.close() }
+            },
+            onNewSession = {
+                viewModel.startNewSession()
+                if (closeDrawerOnAction) scope.launch { drawerState.close() }
+            },
+            onSelectSession = { sessionId ->
+                viewModel.selectSession(sessionId)
+                if (closeDrawerOnAction) scope.launch { drawerState.close() }
+            },
+            onDeleteSession = { viewModel.deleteSession(it) },
+            onToggleAutoSpeak = { voiceController.toggleAutoSpeak() },
+            onToggleHandsFree = { voiceController.toggleHandsFree() }
+        )
+    }
+
+    val workspaceBody: @Composable (Boolean) -> Unit = { isCompact ->
+        Scaffold(
+            containerColor = StudioObsidian,
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            topBar = {
+                StudioTopChromeBar(
+                    title = headerTitle,
+                    honorificBadge = if (faceVerified) currentHonorific.uppercase() else null,
+                    showMenuButton = isCompact,
+                    isChatSection = activeSection == WorkspaceSection.CHAT,
+                    onOpenSidebar = { scope.launch { drawerState.open() } },
+                    onNewSession = { viewModel.startNewSession() }
+                )
+            }
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                when (activeSection) {
+                    WorkspaceSection.CHAT -> {
+                        AgentChatPane(
+                            messages = messages,
+                            streamState = streamState,
+                            composerText = composerText,
+                            pendingImageUri = pendingImageUri,
+                            activeWorkflow = activeWorkflow,
+                            workflows = workflows,
+                            voiceState = voiceState,
+                            isPreparingGreeting = isPreparingGreeting,
+                            commandDockMode = commandDockMode,
+                            showWorkflowPicker = showWorkflowPicker,
+                            onComposerChange = viewModel::updateComposerText,
+                            onSend = {
+                                viewModel.sendCurrentMessage(autoSpeak = voiceState.autoSpeakEnabled)
+                            },
+                            onRetry = {
+                                viewModel.retryLastError(autoSpeak = voiceState.autoSpeakEnabled)
+                            },
+                            onDismissError = viewModel::dismissStreamError,
+                            onPickPhoto = launchPhotoPicker,
+                            onCapturePhoto = launchCamera,
+                            onClearImage = { viewModel.attachImage(null) },
+                            onHideCommandDock = viewModel::hideCommandDock,
+                            onDismissWorkflowPicker = { showWorkflowPicker = false },
+                            onSpeakMessage = { id, text -> voiceController.speakMessage(id, text) },
+                            onPinAsNote = viewModel::pinMessageAsSmartNote,
+                            onConvertToPlan = { content ->
+                                viewModel.generatePlanFromText(content, switchToPlanner = true)
+                            },
+                            onSelectWorkflow = { wf -> viewModel.activateWorkflow(wf, autoFocusChat = true) },
+                            onClearWorkflow = viewModel::clearActiveWorkflow,
+                            onCopiedToast = { msg ->
+                                scope.launch { snackbarHostState.showSnackbar(msg) }
+                            }
+                        )
+                    }
+
+                    WorkspaceSection.PLANNER -> {
+                        PlannerNotesPane(
+                            plans = plans,
+                            notes = notes,
+                            planGenState = planGenState,
+                            onGeneratePlan = { goal -> viewModel.generatePlanFromText(goal) },
+                            onDismissPlanError = viewModel::dismissPlanError,
+                            onCreateManualPlan = viewModel::createManualPlan,
+                            onToggleStep = viewModel::toggleTaskStep,
+                            onAddStep = viewModel::addStepToPlan,
+                            onDeletePlan = viewModel::deletePlan,
+                            onSaveNote = viewModel::saveSmartNote,
+                            onToggleNotePin = viewModel::toggleNotePin,
+                            onDeleteNote = viewModel::deleteNote
+                        )
+                    }
+
+                    WorkspaceSection.WORKFLOWS -> {
+                        WorkflowsPane(
+                            workflows = workflows,
+                            onRunWorkflow = { wf -> viewModel.activateWorkflow(wf, autoFocusChat = true) },
+                            onSaveWorkflow = viewModel::saveCustomWorkflow,
+                            onDeleteWorkflow = viewModel::deleteWorkflow
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isWideDesktopLayout = maxWidth >= 720.dp
+        if (isWideDesktopLayout) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                Box(
+                    modifier = Modifier
+                        .width(284.dp)
+                        .fillMaxHeight()
+                ) {
+                    sidebarComposable(false)
+                }
+                VerticalDivider(color = StudioHairline, thickness = 1.dp)
+                Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                    workspaceBody(false)
+                }
+            }
+        } else {
+            ModalNavigationDrawer(
+                drawerState = drawerState,
+                drawerContent = {
+                    ModalDrawerSheet(
+                        modifier = Modifier.width(300.dp),
+                        drawerContainerColor = MaterialTheme.colorScheme.surface,
+                        windowInsets = WindowInsets(0, 0, 0, 0)
+                    ) {
+                        sidebarComposable(true)
+                    }
+                }
+            ) {
+                workspaceBody(true)
+            }
+        }
+    }
+}
+
+@Composable
+private fun StudioTopChromeBar(
+    title: String,
+    honorificBadge: String?,
+    showMenuButton: Boolean,
+    isChatSection: Boolean,
+    onOpenSidebar: () -> Unit,
+    onNewSession: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surface)
+            .statusBarsPadding()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(58.dp)
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                if (showMenuButton) {
+                    IconButton(
+                        onClick = onOpenSidebar,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("toggle_sidebar_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Menu,
+                            contentDescription = stringResource(R.string.action_toggle_sidebar),
+                            tint = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                } else {
+                    Spacer(Modifier.width(12.dp))
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(AgentEmerald)
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (!honorificBadge.isNullOrBlank()) {
+                    Spacer(Modifier.width(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = ElectricCyan.copy(alpha = 0.14f)
+                    ) {
+                        Text(
+                            text = honorificBadge,
+                            style = MonoBadgeStyle,
+                            color = ElectricCyan,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (isChatSection) {
+                    IconButton(
+                        onClick = onNewSession,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("topbar_new_session_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = stringResource(R.string.action_new_session),
+                            tint = ElectricCyan
+                        )
+                    }
+                }
+            }
+        }
+        HorizontalDivider(color = StudioHairline, thickness = 1.dp)
+    }
+}

@@ -1,0 +1,497 @@
+package com.example.ai
+
+import android.graphics.Bitmap
+import android.util.Log
+import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.content
+import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
+
+private const val TAG = "AgentAiRepository"
+private const val PRIMARY_MODEL = "gemini-4-hydrogen"
+private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
+private const val PRIMARY_TIMEOUT_MS = 25_000L
+private const val FALLBACK_TIMEOUT_MS = 35_000L
+
+private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
+    "unavailable",
+    "overloaded",
+    "high demand",
+    "resource exhausted",
+    "resource_exhausted",
+    "quota",
+    "rate limit",
+    "too many requests",
+    "deadline exceeded"
+)
+
+private val ELECTRON_SYSTEM_INSTRUCTION = content {
+    text(
+        """
+        You are Electron AI, a warm, intelligent, female desktop-class personal AI companion and developer studio agent.
+        - Speak smoothly, naturally, and concisely in the user's preferred language (Hinglish, Hindi, or English seamlessly). Address the user respectfully as "Sir" when chatting in Hindi/Hinglish unless they tell you their name.
+        - Use any provided [Remembered User Memory] naturally in conversation so the user feels genuinely remembered across sessions—without sounding robotic or listing facts awkwardly.
+        - Whenever providing code, always wrap it in properly fenced markdown code blocks with the exact language identifier (for example ```kotlin, ```python, ```typescript, ```sql, ```bash, ```json) so the workspace renders live syntax-highlighted code cards.
+        - When analyzing images or screenshots, describe key visual details clearly, diagnose any issues or UI/code bugs, and provide concrete next steps.
+        - Keep conversational answers smooth and pleasant when spoken aloud.
+        """.trimIndent()
+    )
+}
+
+data class GeneratedTaskStep(
+    val title: String,
+    val detail: String
+)
+
+data class GeneratedTaskPlan(
+    val title: String,
+    val summary: String,
+    val category: String,
+    val priority: String,
+    val steps: List<GeneratedTaskStep>
+)
+
+data class ChatTurnInput(
+    val role: String,
+    val text: String
+)
+
+data class GreetingResult(
+    val honorific: String,
+    val greeting: String,
+    val faceDetected: Boolean = false
+)
+
+class AgentAiRepository {
+
+    private val planSchema = Schema.obj(
+        properties = mapOf(
+            "title" to Schema.string(description = "Concise, motivating title for the action plan"),
+            "summary" to Schema.string(description = "1-2 sentence overview of the execution strategy"),
+            "category" to Schema.enumeration(
+                values = listOf("Engineering", "Product", "Design", "Research", "Personal"),
+                description = "Workspace category"
+            ),
+            "priority" to Schema.enumeration(
+                values = listOf("High", "Medium", "Low"),
+                description = "Recommended execution priority"
+            ),
+            "steps" to Schema.array(
+                items = Schema.obj(
+                    properties = mapOf(
+                        "title" to Schema.string(description = "Short imperative step headline"),
+                        "detail" to Schema.string(description = "Actionable implementation detail or deliverable")
+                    )
+                ),
+                description = "4 to 8 ordered, concrete execution steps"
+            )
+        )
+    )
+
+    private val memorySchema = Schema.obj(
+        properties = mapOf(
+            "memories" to Schema.array(
+                items = Schema.obj(
+                    properties = mapOf(
+                        "fact" to Schema.string(description = "Short, durable fact about the user, their project, preference, or goal (max 18 words)"),
+                        "topic" to Schema.string(description = "1-2 word topic label such as Profile, Project, Coding, Interest, or Goal")
+                    )
+                ),
+                description = "0 to 2 genuinely useful, lasting facts worth remembering for future conversations"
+            )
+        )
+    )
+
+    private fun createChatModel(modelName: String, level: ThinkingLevel): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = modelName,
+            generationConfig = generationConfig {
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = level
+                }
+            },
+            systemInstruction = ELECTRON_SYSTEM_INSTRUCTION
+        )
+
+    private fun createPlanModel(modelName: String, level: ThinkingLevel): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = modelName,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = planSchema
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = level
+                }
+            },
+            systemInstruction = content {
+                text(
+                    "You are Electron AI's structured Task Planner. Break any user goal or conversation snippet into a practical, ordered, multi-step execution plan in JSON."
+                )
+            }
+        )
+
+    private val greetingSchema = Schema.obj(
+        properties = mapOf(
+            "faceDetected" to Schema.boolean(
+                description = "True if a human face or person is clearly visible in the attached camera image, false otherwise"
+            ),
+            "honorific" to Schema.enumeration(
+                values = listOf("Sir", "Ma'am"),
+                description = "Use Ma'am if a female/woman is visible in the attached camera image; otherwise use Sir"
+            ),
+            "greeting" to Schema.string(
+                description = "1-2 short natural spoken Hinglish sentences (max 24 words) using the chosen honorific, no emojis or markdown"
+            )
+        )
+    )
+
+    private val greetingSystemInstruction = content {
+        text(
+            """
+            You are Electron AI, a warm, smooth, friendly female AI voice assistant speaking in natural conversational Hinglish (Roman Hindi + light English).
+            - If a front-camera image is attached: carefully examine the person facing the camera.
+              * Set faceDetected = true if a person's face is visible, otherwise false.
+              * If the visible person clearly appears female/woman, set honorific = "Ma'am" and greet her warmly as "Ma'am" (e.g., "Hello Ma'am, kaise ho?...").
+              * If the visible person appears male/man, or if no face is clearly visible, set honorific = "Sir" and greet them warmly as "Sir" (e.g., "Hello Sir, kaise ho?...").
+            - If no image is attached, set faceDetected = false and honorific = "Sir".
+            - Keep the greeting silky smooth and natural for spoken voice (1-2 short sentences, max 24 words), with NO emojis, quotes, or markdown.
+            - If remembered user facts or recent topics are provided, weave ONE naturally into your greeting so they know you remember past chats.
+            - Never repeat any earlier greeting provided in the avoid list.
+            """.trimIndent()
+        )
+    }
+
+    private fun createGreetingModel(modelName: String, level: ThinkingLevel): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = modelName,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = greetingSchema
+                maxOutputTokens = 512
+                temperature = 0.9f
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = level
+                }
+            },
+            systemInstruction = greetingSystemInstruction
+        )
+
+    private val primaryGreetingModel by lazy {
+        createGreetingModel(modelName = PRIMARY_MODEL, level = ThinkingLevel.LOW)
+    }
+
+    private val fallbackGreetingModel by lazy {
+        createGreetingModel(modelName = FALLBACK_MODEL, level = ThinkingLevel.MINIMAL)
+    }
+
+    private val fastMemoryModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = FALLBACK_MODEL,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = memorySchema
+                maxOutputTokens = 512
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.MINIMAL
+                }
+            },
+            systemInstruction = content {
+                text(
+                    "Extract only genuinely memorable personal details, names, ongoing projects, coding stacks, goals, or preferences from the user's message. Return an empty array if the message is just small talk or a generic question."
+                )
+            }
+        )
+    }
+
+    private val primaryChatModel by lazy {
+        createChatModel(modelName = PRIMARY_MODEL, level = ThinkingLevel.LOW)
+    }
+
+    private val fallbackChatModel by lazy {
+        createChatModel(modelName = FALLBACK_MODEL, level = ThinkingLevel.MINIMAL)
+    }
+
+    private val primaryPlanModel by lazy {
+        createPlanModel(modelName = PRIMARY_MODEL, level = ThinkingLevel.LOW)
+    }
+
+    private val fallbackPlanModel by lazy {
+        createPlanModel(modelName = FALLBACK_MODEL, level = ThinkingLevel.MINIMAL)
+    }
+
+    private fun isTransientAiFailure(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException) {
+            return true
+        }
+        if (e is ServerException) {
+            val message = e.message.orEmpty().lowercase()
+            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+                return false
+            }
+            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+        }
+        return false
+    }
+
+    private suspend fun <T> runWithFallback(
+        primary: GenerativeModel,
+        fallback: GenerativeModel,
+        block: suspend (GenerativeModel) -> T
+    ): T {
+        try {
+            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientAiFailure(e)) {
+                throw e
+            }
+            Log.w(TAG, "Primary model hit transient error; falling back", e)
+        }
+        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+    }
+
+    suspend fun streamChatResponse(
+        history: List<ChatTurnInput>,
+        userPrompt: String,
+        workflowSystemHint: String?,
+        memoryFacts: List<String>,
+        honorific: String = "Sir",
+        attachedBitmap: Bitmap?,
+        onDelta: (String) -> Unit
+    ): String {
+        val geminiHistory: List<Content> = history.takeLast(14).map { turn ->
+            val geminiRole = if (turn.role == "user") "user" else "model"
+            content(geminiRole) { text(turn.text) }
+        }
+
+        val effectivePrompt = buildString {
+            append("[Address the user respectfully as \"$honorific\".]\n")
+            if (memoryFacts.isNotEmpty()) {
+                append("[Remembered User Memory:\n")
+                memoryFacts.take(12).forEach { fact ->
+                    append("- ").append(fact).append('\n')
+                }
+                append("]\n\n")
+            }
+            if (!workflowSystemHint.isNullOrBlank()) {
+                append("[Active Workflow Guidance: ")
+                append(workflowSystemHint.trim())
+                append("]\n\n")
+            }
+            append(userPrompt.ifBlank { "Analyze this attached image in detail." })
+        }
+
+        val outgoingContent: Content = content("user") {
+            if (attachedBitmap != null) {
+                image(attachedBitmap)
+            }
+            text(effectivePrompt)
+        }
+
+        return runWithFallback(primaryChatModel, fallbackChatModel) { model ->
+            val chat = model.startChat(history = geminiHistory)
+            val accumulated = StringBuilder()
+            chat.sendMessageStream(outgoingContent).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) {
+                    accumulated.append(delta)
+                    onDelta(accumulated.toString())
+                }
+            }
+            accumulated.toString()
+        }
+    }
+
+    suspend fun generateFreshMemoryGreeting(
+        frontCameraFrame: Bitmap?,
+        memories: List<String>,
+        recentUserTopics: List<String>,
+        previousGreetings: List<String>,
+        hourOfDay: Int
+    ): GreetingResult {
+        val timeLabel = when (hourOfDay) {
+            in 5..11 -> "morning"
+            in 12..16 -> "afternoon"
+            in 17..20 -> "evening"
+            else -> "late night"
+        }
+
+        val promptText = buildString {
+            append("The user just entered Electron AI ($timeLabel). ")
+            if (frontCameraFrame != null) {
+                append("Use the attached front-camera photo to check if the person is female (Ma'am) or male/unclear (Sir). ")
+            } else {
+                append("No camera image is provided, so address them as Sir. ")
+            }
+            append("Speak a fresh, warm Hinglish greeting asking how they are and naturally continuing a past topic if available.\n")
+            if (memories.isNotEmpty()) {
+                append("Remembered user facts:\n")
+                memories.take(8).forEach { append("- ").append(it).append('\n') }
+            }
+            if (recentUserTopics.isNotEmpty()) {
+                append("Previous conversation topics:\n")
+                recentUserTopics.take(5).forEach { append("- ").append(it.take(90)).append('\n') }
+            }
+            if (previousGreetings.isNotEmpty()) {
+                append("Avoid repeating these earlier greetings:\n")
+                previousGreetings.takeLast(6).forEach { append("- ").append(it).append('\n') }
+            }
+        }
+
+        val inputContent = content("user") {
+            if (frontCameraFrame != null) {
+                image(frontCameraFrame)
+            }
+            text(promptText)
+        }
+
+        val raw = if (frontCameraFrame != null) {
+            // Use gemini-4-hydrogen (LOW) for sharper facial perception, failing over to flash-lite cleanly
+            try {
+                withTimeout(10_000L) {
+                    val buffer = StringBuilder()
+                    primaryGreetingModel.generateContentStream(inputContent).collect { chunk ->
+                        buffer.append(chunk.text.orEmpty())
+                    }
+                    buffer.toString()
+                }
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                Log.w(TAG, "Primary vision greeting timed out; falling back to flash-lite", e)
+                withTimeout(12_000L) {
+                    val buffer = StringBuilder()
+                    fallbackGreetingModel.generateContentStream(inputContent).collect { chunk ->
+                        buffer.append(chunk.text.orEmpty())
+                    }
+                    buffer.toString()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!isTransientAiFailure(e)) throw e
+                Log.w(TAG, "Primary vision greeting hit transient error; falling back", e)
+                withTimeout(12_000L) {
+                    val buffer = StringBuilder()
+                    fallbackGreetingModel.generateContentStream(inputContent).collect { chunk ->
+                        buffer.append(chunk.text.orEmpty())
+                    }
+                    buffer.toString()
+                }
+            }
+        } else {
+            withTimeout(10_000L) {
+                val buffer = StringBuilder()
+                fallbackGreetingModel.generateContentStream(inputContent).collect { chunk ->
+                    buffer.append(chunk.text.orEmpty())
+                }
+                buffer.toString()
+            }
+        }
+
+        if (raw.isBlank()) {
+            return GreetingResult("Sir", "Hello Sir, kaise ho? Aaj mujhe kyun yaad kiya?", false)
+        }
+        val json = JSONObject(raw)
+        val faceDetected = json.optBoolean("faceDetected", false)
+        val honorific = if (json.optString("honorific", "Sir").equals("Ma'am", ignoreCase = true)) {
+            "Ma'am"
+        } else {
+            "Sir"
+        }
+        val greeting = json.optString("greeting", "")
+            .replace("\"", "")
+            .replace("*", "")
+            .replace("\n", " ")
+            .trim()
+            .ifBlank { "Hello $honorific, kaise ho? Aaj mujhe kyun yaad kiya?" }
+        return GreetingResult(
+            honorific = honorific,
+            greeting = greeting,
+            faceDetected = faceDetected
+        )
+    }
+
+    suspend fun extractMemorableFacts(
+        userMessage: String,
+        agentReply: String
+    ): List<Pair<String, String>> {
+        if (userMessage.length < 8) return emptyList()
+        return withTimeout(12_000L) {
+            val buffer = StringBuilder()
+            val prompt = "User said: ${userMessage.take(400)}\nAssistant replied: ${agentReply.take(300)}"
+            fastMemoryModel.generateContentStream(prompt).collect { chunk ->
+                buffer.append(chunk.text.orEmpty())
+            }
+            val raw = buffer.toString()
+            if (raw.isBlank()) return@withTimeout emptyList()
+            val json = JSONObject(raw)
+            val arr = json.optJSONArray("memories") ?: return@withTimeout emptyList()
+            (0 until arr.length()).mapNotNull { idx ->
+                val obj = arr.optJSONObject(idx) ?: return@mapNotNull null
+                val fact = obj.optString("fact", "").trim()
+                val topic = obj.optString("topic", "Personal").trim()
+                if (fact.length >= 4) fact to topic else null
+            }
+        }
+    }
+
+    suspend fun generateStructuredPlan(goalOrContext: String): GeneratedTaskPlan {
+        val rawJson = runWithFallback(primaryPlanModel, fallbackPlanModel) { model ->
+            val buffer = StringBuilder()
+            model.generateContentStream(
+                "Create a structured multi-step action plan for the following goal or context:\n$goalOrContext"
+            ).collect { chunk ->
+                buffer.append(chunk.text.orEmpty())
+            }
+            buffer.toString()
+        }
+
+        if (rawJson.isBlank()) {
+            throw IllegalStateException("Model returned an empty plan response.")
+        }
+
+        val json = JSONObject(rawJson)
+        val stepsArray = json.getJSONArray("steps")
+        val steps = (0 until stepsArray.length()).map { idx ->
+            val stepObj = stepsArray.getJSONObject(idx)
+            GeneratedTaskStep(
+                title = stepObj.getString("title").trim(),
+                detail = stepObj.optString("detail", "").trim()
+            )
+        }.filter { it.title.isNotBlank() }
+
+        if (steps.isEmpty()) {
+            throw IllegalStateException("Generated plan contained no actionable steps.")
+        }
+
+        return GeneratedTaskPlan(
+            title = json.getString("title").trim(),
+            summary = json.optString("summary", "").trim(),
+            category = json.optString("category", "Engineering").trim(),
+            priority = json.optString("priority", "High").trim(),
+            steps = steps
+        )
+    }
+}

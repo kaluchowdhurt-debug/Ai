@@ -1,0 +1,28 @@
+<resources>
+    <string name="app_name">Electron AI</string>
+    <string name="studio_tagline">Desktop-class AI agent workspace</string>
+    <string name="nav_chat">Agent Studio</string>
+    <string name="nav_planner">Planner &amp; Notes</string>
+    <string name="nav_workflows">Workflows</string>
+    <string name="action_new_session">New Session</string>
+    <string name="action_send_prompt">Send prompt</string>
+    <string name="action_attach_photo">Attach photo</string>
+    <string name="action_take_photo">Capture photo with camera</string>
+    <string name="action_voice_input">Start or stop voice input</string>
+    <string name="action_open_workflows">Insert workflow template</string>
+    <string name="action_toggle_sidebar">Toggle workspace sidebar</string>
+    <string name="action_copy_code">Copy code</string>
+    <string name="action_expand_code">Expand code</string>
+    <string name="action_speak_reply">Read reply aloud</string>
+    <string name="action_stop_speaking">Stop reading aloud</string>
+    <string name="action_save_as_note">Save as smart note</string>
+    <string name="action_convert_to_plan">Turn into task plan</string>
+    <string name="composer_placeholder">Ask Electron AI, attach a photo, or speak…</string>
+    <string name="listening_prompt">Listening… speak your command</string>
+    <string name="empty_sessions_hint">No saved sessions yet. Start a conversation to build your local workspace.</string>
+    <string name="empty_plans_hint">Generate a structured multi-step action plan with AI or create one manually.</string>
+    <string name="empty_notes_hint">Pin any AI insight or capture your own technical notes here.</string>
+    <string name="permission_audio_denied">Microphone access is needed for voice commands.</string>
+    <string name="permission_camera_denied">Camera access is needed to capture photos for visual analysis.</string>
+    <string name="voice_unavailable">Speech recognition is unavailable on this device.</string>
+</resources>
