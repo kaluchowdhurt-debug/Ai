@@ -3,6 +3,8 @@ package com.example.device
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
+import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -39,6 +41,7 @@ class VoiceController(
     private val onSpeechFinishedForAutoListen: () -> Unit = {}
 ) {
     private val appContext = context.applicationContext
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
@@ -46,7 +49,12 @@ class VoiceController(
     private var pendingGreetingText: String? = null
     private var greetingDoneRunnable: Runnable? = null
     private var continuousListenRunnable: Runnable? = null
+    private var unmuteBeepRunnable: Runnable? = null
     private var manualStopRequested = false
+
+    private var mutedSystemStream = false
+    private var mutedNotificationStream = false
+    private var mutedMusicStreamForBeep = false
 
     @Volatile
     private var continuousListeningActive = false
@@ -96,6 +104,93 @@ class VoiceController(
         }
     }
 
+    /**
+     * Suppresses Android's SpeechRecognizer start/stop chime ("ding-dong") so hands-free
+     * continuous listening stays completely silent. Always restores all streams before TTS speaks.
+     */
+    private fun suppressRecognizerBeepTemporarily(includeMusicBriefly: Boolean) {
+        val am = audioManager ?: return
+        if (_state.value.isSpeakingGreeting || _state.value.speakingMessageId != null) return
+
+        unmuteBeepRunnable?.let { mainHandler.removeCallbacks(it) }
+        unmuteBeepRunnable = null
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                if (!mutedSystemStream && !am.isStreamMute(AudioManager.STREAM_SYSTEM)) {
+                    am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_MUTE, 0)
+                    mutedSystemStream = true
+                }
+            } catch (_: Exception) {
+            }
+            try {
+                if (!mutedNotificationStream && !am.isStreamMute(AudioManager.STREAM_NOTIFICATION)) {
+                    am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_MUTE, 0)
+                    mutedNotificationStream = true
+                }
+            } catch (_: Exception) {
+            }
+            if (includeMusicBriefly) {
+                try {
+                    if (!mutedMusicStreamForBeep && !am.isStreamMute(AudioManager.STREAM_MUSIC)) {
+                        am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
+                        mutedMusicStreamForBeep = true
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        // Guaranteed safety unmute so user audio / TTS is never left muted
+        val restore = Runnable {
+            restoreMusicStreamOnly()
+        }
+        unmuteBeepRunnable = restore
+        mainHandler.postDelayed(restore, 450L)
+    }
+
+    private fun restoreMusicStreamOnly() {
+        val am = audioManager ?: return
+        unmuteBeepRunnable?.let { mainHandler.removeCallbacks(it) }
+        unmuteBeepRunnable = null
+        if (mutedMusicStreamForBeep && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+            } catch (_: Exception) {
+            }
+            mutedMusicStreamForBeep = false
+        }
+    }
+
+    private fun restoreAllMutedStreamsImmediately() {
+        val am = audioManager ?: return
+        unmuteBeepRunnable?.let { mainHandler.removeCallbacks(it) }
+        unmuteBeepRunnable = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            if (mutedMusicStreamForBeep) {
+                try {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+                } catch (_: Exception) {
+                }
+                mutedMusicStreamForBeep = false
+            }
+            if (mutedNotificationStream) {
+                try {
+                    am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_UNMUTE, 0)
+                } catch (_: Exception) {
+                }
+                mutedNotificationStream = false
+            }
+            if (mutedSystemStream) {
+                try {
+                    am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_UNMUTE, 0)
+                } catch (_: Exception) {
+                }
+                mutedSystemStream = false
+            }
+        }
+    }
+
     fun setContinuousListeningMode(active: Boolean, agentBusy: Boolean) {
         continuousListeningActive = active
         isAgentBusy = agentBusy
@@ -103,12 +198,17 @@ class VoiceController(
             cancelScheduledContinuousListen()
             if (!active) {
                 stopListening()
+                restoreAllMutedStreamsImmediately()
             }
             return
         }
         val st = _state.value
-        if (!st.isListening && !st.isSpeakingGreeting && st.speakingMessageId == null) {
-            scheduleContinuousListen(delayMs = 520L)
+        if (!st.isListening &&
+            !st.isSpeakingGreeting &&
+            st.speakingMessageId == null &&
+            pendingGreetingText == null
+        ) {
+            scheduleContinuousListen(delayMs = 700L)
         }
     }
 
@@ -117,7 +217,7 @@ class VoiceController(
         continuousListenRunnable = null
     }
 
-    private fun scheduleContinuousListen(delayMs: Long = 650L) {
+    private fun scheduleContinuousListen(delayMs: Long = 950L) {
         cancelScheduledContinuousListen()
         if (!continuousListeningActive || isAgentBusy || !_state.value.handsFreeEnabled) return
         val runnable = Runnable {
@@ -128,7 +228,8 @@ class VoiceController(
                 st.handsFreeEnabled &&
                 !st.isListening &&
                 !st.isSpeakingGreeting &&
-                st.speakingMessageId == null
+                st.speakingMessageId == null &&
+                pendingGreetingText == null
             ) {
                 onSpeechFinishedForAutoListen()
             }
@@ -220,7 +321,8 @@ class VoiceController(
         }
 
         if (triggerAutoListen && !manualStopRequested && _state.value.handsFreeEnabled) {
-            scheduleContinuousListen(delayMs = 380L)
+            // Calm breath pause after speech completes so the final syllable never clips
+            scheduleContinuousListen(delayMs = 680L)
         }
     }
 
@@ -231,7 +333,7 @@ class VoiceController(
                 activeFinalUtteranceId = null
                 _state.value = _state.value.copy(isSpeakingGreeting = false)
                 if (triggerAutoListen && !manualStopRequested && _state.value.handsFreeEnabled) {
-                    scheduleContinuousListen(delayMs = 380L)
+                    scheduleContinuousListen(delayMs = 650L)
                 }
             }
         }
@@ -243,13 +345,14 @@ class VoiceController(
         val clean = sanitizeForSmoothSpeech(text).ifBlank { DEFAULT_GREETING_TEXT }
         cancelScheduledContinuousListen()
         stopListening()
+        restoreAllMutedStreamsImmediately()
         manualStopRequested = false
         _state.value = _state.value.copy(isSpeakingGreeting = true)
         if (ttsReady) {
             speakGreetingInternal(clean)
         } else {
             pendingGreetingText = clean
-            scheduleGreetingReset(5400L, triggerAutoListen = true)
+            scheduleGreetingReset(14000L, triggerAutoListen = true)
         }
     }
 
@@ -258,28 +361,30 @@ class VoiceController(
         if (clean.isBlank()) return
         cancelScheduledContinuousListen()
         stopListening()
+        restoreAllMutedStreamsImmediately()
         manualStopRequested = false
         _state.value = _state.value.copy(isSpeakingGreeting = true)
         if (ttsReady) {
             speakGreetingInternal(clean)
         } else {
-            scheduleGreetingReset(1800L, triggerAutoListen = true)
+            scheduleGreetingReset(3200L, triggerAutoListen = true)
         }
     }
 
     private fun speakGreetingInternal(cleanText: String) {
-        val estimatedMs = (cleanText.length * 100L).coerceIn(4200L, 13000L)
+        // Generous safety-only watchdog so UtteranceProgressListener.onDone finishes naturally first
+        val safetyTimeoutMs = (cleanText.length * 175L + 4500L).coerceIn(9000L, 28000L)
         val ok = speakChunkedSmoothly(cleanText, prefix = GREETING_PREFIX)
         if (!ok) {
-            scheduleGreetingReset(2800L, triggerAutoListen = true)
+            scheduleGreetingReset(3200L, triggerAutoListen = true)
         } else {
-            scheduleGreetingReset(estimatedMs, triggerAutoListen = true)
+            scheduleGreetingReset(safetyTimeoutMs, triggerAutoListen = true)
         }
     }
 
     fun speakMessage(messageId: Long, rawMarkdown: String) {
         if (!ttsReady) {
-            scheduleContinuousListen(delayMs = 500L)
+            scheduleContinuousListen(delayMs = 750L)
             return
         }
         if (_state.value.speakingMessageId == messageId) {
@@ -288,11 +393,12 @@ class VoiceController(
         }
         val cleanText = sanitizeForSmoothSpeech(rawMarkdown).take(3200)
         if (cleanText.isBlank()) {
-            scheduleContinuousListen(delayMs = 500L)
+            scheduleContinuousListen(delayMs = 750L)
             return
         }
         cancelScheduledContinuousListen()
         stopListening()
+        restoreAllMutedStreamsImmediately()
         manualStopRequested = false
         greetingDoneRunnable?.let { mainHandler.removeCallbacks(it) }
         _state.value = _state.value.copy(
@@ -363,8 +469,9 @@ class VoiceController(
         if (!next) {
             cancelScheduledContinuousListen()
             stopListening()
+            restoreAllMutedStreamsImmediately()
         } else if (continuousListeningActive && !isAgentBusy) {
-            scheduleContinuousListen(delayMs = 350L)
+            scheduleContinuousListen(delayMs = 500L)
         }
     }
 
@@ -377,6 +484,15 @@ class VoiceController(
             mainHandler.post { startListening(silentOnNoMatch) }
             return
         }
+        // CRITICAL: Never cut off Electron while it is speaking its greeting or replying!
+        if (silentOnNoMatch &&
+            (_state.value.isSpeakingGreeting ||
+                _state.value.speakingMessageId != null ||
+                pendingGreetingText != null ||
+                isAgentBusy)
+        ) {
+            return
+        }
         if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
             if (!silentOnNoMatch) {
                 _state.value = _state.value.copy(
@@ -386,8 +502,13 @@ class VoiceController(
             }
             return
         }
-        stopSpeakingInternal(manual = false)
+        if (!silentOnNoMatch) {
+            stopSpeakingInternal(manual = false)
+        }
         stopListeningInternal()
+
+        // Mute Android's mic start/stop beep silently before starting recognition
+        suppressRecognizerBeepTemporarily(includeMusicBriefly = true)
 
         var submittedResult = false
         val recognizer = SpeechRecognizer.createSpeechRecognizer(appContext)
@@ -411,6 +532,8 @@ class VoiceController(
             override fun onBufferReceived(buffer: ByteArray?) {}
 
             override fun onEndOfSpeech() {
+                // Keep beep muted briefly while recognizer closes its audio channel
+                suppressRecognizerBeepTemporarily(includeMusicBriefly = true)
                 _state.value = _state.value.copy(isListening = false, audioLevel = 0f)
             }
 
@@ -424,6 +547,7 @@ class VoiceController(
 
                 if (canRescue) {
                     submittedResult = true
+                    restoreAllMutedStreamsImmediately()
                     _state.value = _state.value.copy(
                         isListening = false,
                         audioLevel = 0f,
@@ -437,6 +561,8 @@ class VoiceController(
                 val shouldRestartContinuously = continuousListeningActive &&
                     !isAgentBusy &&
                     _state.value.handsFreeEnabled &&
+                    !_state.value.isSpeakingGreeting &&
+                    _state.value.speakingMessageId == null &&
                     error != SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
 
                 val msg = if (silentOnNoMatch || shouldRestartContinuously) {
@@ -457,8 +583,11 @@ class VoiceController(
                     statusNotice = msg
                 )
                 if (shouldRestartContinuously) {
-                    val retryDelay = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1350L else 680L
+                    suppressRecognizerBeepTemporarily(includeMusicBriefly = true)
+                    val retryDelay = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1800L else 1200L
                     scheduleContinuousListen(delayMs = retryDelay)
+                } else {
+                    restoreAllMutedStreamsImmediately()
                 }
             }
 
@@ -477,9 +606,12 @@ class VoiceController(
                 )
                 if (best.isNotBlank()) {
                     submittedResult = true
+                    restoreAllMutedStreamsImmediately()
                     onFinalTranscript(best)
                 } else if (continuousListeningActive && !isAgentBusy && _state.value.handsFreeEnabled) {
-                    scheduleContinuousListen(delayMs = 550L)
+                    scheduleContinuousListen(delayMs = 1050L)
+                } else {
+                    restoreAllMutedStreamsImmediately()
                 }
             }
 
@@ -508,9 +640,9 @@ class VoiceController(
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 4500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2800L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 10000L)
         }
         recognizer.startListening(intent)
     }
@@ -575,6 +707,7 @@ class VoiceController(
         activeFinalUtteranceId = null
         greetingDoneRunnable?.let { mainHandler.removeCallbacks(it) }
         stopListening()
+        restoreAllMutedStreamsImmediately()
         try {
             tts?.stop()
             tts?.shutdown()

@@ -12,10 +12,12 @@ import com.example.data.AgentMemoryEntity
 import com.example.data.ChatMessageEntity
 import com.example.data.ChatSessionEntity
 import com.example.data.ElectronDatabase
+import com.example.data.PendingFileAttachment
 import com.example.data.PromptWorkflowEntity
 import com.example.data.SmartNoteEntity
 import com.example.data.TaskPlanWithSteps
 import com.example.data.WorkspaceRepository
+import com.google.firebase.FirebaseApp
 import java.util.Calendar
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -43,7 +45,8 @@ enum class WorkspaceSection {
 enum class CommandDockMode {
     HIDDEN,
     TEXT_INPUT,
-    MEDIA_UPLOAD
+    PHOTO_UPLOAD,
+    FILE_UPLOAD
 }
 
 sealed interface AgentStreamState {
@@ -82,6 +85,9 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
 
     private val _pendingImageUri = MutableStateFlow<Uri?>(null)
     val pendingImageUri: StateFlow<Uri?> = _pendingImageUri.asStateFlow()
+
+    private val _pendingFile = MutableStateFlow<PendingFileAttachment?>(null)
+    val pendingFile: StateFlow<PendingFileAttachment?> = _pendingFile.asStateFlow()
 
     private val _activeWorkflow = MutableStateFlow<PromptWorkflowEntity?>(null)
     val activeWorkflow: StateFlow<PromptWorkflowEntity?> = _activeWorkflow.asStateFlow()
@@ -192,7 +198,6 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
                 )
             } finally {
                 frontCameraFrame?.recycle()
-                _isPreparingGreeting.value = false
             }
 
             _currentHonorific.value = result.honorific
@@ -203,7 +208,9 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
 
             recentSpokenGreetings.add(greeting)
             if (recentSpokenGreetings.size > 10) recentSpokenGreetings.removeAt(0)
+            // Emit pendingGreeting BEFORE clearing isPreparingGreeting so continuous listening never interrupts it
             _pendingGreeting.value = System.currentTimeMillis() to greeting
+            _isPreparingGreeting.value = false
         }
     }
 
@@ -254,6 +261,7 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
         _activeSessionId.value = null
         _activeWorkflow.value = null
         _pendingImageUri.value = null
+        _pendingFile.value = null
         _commandDockMode.value = CommandDockMode.HIDDEN
         _streamState.value = AgentStreamState.Idle
         _activeSection.value = WorkspaceSection.CHAT
@@ -269,6 +277,7 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
     fun hideCommandDock() {
         _commandDockMode.value = CommandDockMode.HIDDEN
         _pendingImageUri.value = null
+        _pendingFile.value = null
         _activeWorkflow.value = null
     }
 
@@ -312,18 +321,62 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
         sendCurrentMessage(autoSpeak = true)
     }
 
+    fun submitLiveVisualVoiceQuery(transcript: String, liveFrame: Bitmap?) {
+        val spoken = transcript.trim()
+        if (spoken.isEmpty()) {
+            liveFrame?.recycle()
+            return
+        }
+        if (_streamState.value is AgentStreamState.Thinking || _streamState.value is AgentStreamState.Streaming) {
+            liveFrame?.recycle()
+            return
+        }
+        if (_streamState.value is AgentStreamState.Error) {
+            _streamState.value = AgentStreamState.Idle
+        }
+        _activeSection.value = WorkspaceSection.CHAT
+        appendVoiceTranscript(spoken)
+        sendCurrentMessage(autoSpeak = true, ephemeralLiveFrame = liveFrame)
+    }
+
     fun attachImage(uri: Uri?) {
         _pendingImageUri.value = uri
         if (uri != null) {
-            _commandDockMode.value = CommandDockMode.MEDIA_UPLOAD
-        } else if (_commandDockMode.value == CommandDockMode.MEDIA_UPLOAD && _composerText.value.isBlank()) {
+            _commandDockMode.value = CommandDockMode.PHOTO_UPLOAD
+        } else if (_commandDockMode.value == CommandDockMode.PHOTO_UPLOAD &&
+            _composerText.value.isBlank() &&
+            _pendingFile.value == null
+        ) {
             _commandDockMode.value = CommandDockMode.HIDDEN
+        }
+    }
+
+    fun attachFile(uri: Uri?, onAttached: ((String) -> Unit)? = null) {
+        if (uri == null) {
+            _pendingFile.value = null
+            if (_commandDockMode.value == CommandDockMode.FILE_UPLOAD &&
+                _composerText.value.isBlank() &&
+                _pendingImageUri.value == null
+            ) {
+                _commandDockMode.value = CommandDockMode.HIDDEN
+            }
+            return
+        }
+        viewModelScope.launch {
+            val attachment = workspaceRepository.inspectFileUri(uri)
+            if (attachment != null) {
+                _pendingFile.value = attachment
+                _commandDockMode.value = CommandDockMode.FILE_UPLOAD
+                onAttached?.invoke(attachment.displayName)
+            } else {
+                _events.tryEmit(WorkspaceEvent.Toast("Could not read selected file"))
+            }
         }
     }
 
     fun clearActiveWorkflow() {
         _activeWorkflow.value = null
-        if (_composerText.value.isBlank() && _pendingImageUri.value == null) {
+        if (_composerText.value.isBlank() && _pendingImageUri.value == null && _pendingFile.value == null) {
             _commandDockMode.value = CommandDockMode.HIDDEN
         }
     }
@@ -345,35 +398,70 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
         sendCurrentMessage(explicitWorkflowTag = workflowTag)
     }
 
+    private fun ensureFirebaseInitialized(): Boolean {
+        val appContext = getApplication<Application>().applicationContext
+        if (FirebaseApp.getApps(appContext).isNotEmpty()) return true
+        return try {
+            FirebaseApp.initializeApp(appContext) != null
+        } catch (e: Exception) {
+            Log.e(TAG, "Firebase initialization check failed", e)
+            false
+        }
+    }
+
     fun sendCurrentMessage(
         autoSpeak: Boolean = false,
-        explicitWorkflowTag: String? = null
+        explicitWorkflowTag: String? = null,
+        ephemeralLiveFrame: Bitmap? = null
     ) {
         if (_streamState.value is AgentStreamState.Thinking || _streamState.value is AgentStreamState.Streaming) {
+            ephemeralLiveFrame?.recycle()
             return
         }
         val promptText = _composerText.value.trim()
         val attachedUri = _pendingImageUri.value
-        if (promptText.isEmpty() && attachedUri == null) return
+        val attachedFile = _pendingFile.value
+        if (promptText.isEmpty() && attachedUri == null && attachedFile == null) {
+            ephemeralLiveFrame?.recycle()
+            return
+        }
 
         val workflow = _activeWorkflow.value
         _composerText.value = ""
         _pendingImageUri.value = null
+        _pendingFile.value = null
         _commandDockMode.value = CommandDockMode.HIDDEN
 
         viewModelScope.launch {
             _streamState.value = AgentStreamState.Thinking
             try {
+                if (!ensureFirebaseInitialized()) {
+                    _streamState.value = AgentStreamState.Error(
+                        message = "Firebase config (app/google-services.json) is missing in this APK build. Rebuild from AI Studio Settings -> Generate APK or add GOOGLE_SERVICES_JSON in GitHub Secrets.",
+                        retryPrompt = promptText.ifBlank { null }
+                    )
+                    return@launch
+                }
+
                 val compressed = if (attachedUri != null) {
                     workspaceRepository.persistCompressedAttachment(attachedUri)
                 } else {
                     null
                 }
-                val savedImagePath = compressed?.first
-                val bitmap = compressed?.second
+                val loadedFile = if (attachedFile != null) {
+                    workspaceRepository.loadFilePayload(attachedFile)
+                } else {
+                    null
+                }
+                val savedImagePath = compressed?.first ?: loadedFile?.savedImagePath
+                val bitmap = compressed?.second ?: ephemeralLiveFrame
 
                 val sessionId = _activeSessionId.value ?: workspaceRepository.createSession(
-                    title = deriveSessionTitle(promptText, attachedUri != null, workflow?.title),
+                    title = deriveSessionTitle(
+                        prompt = promptText.ifBlank { attachedFile?.displayName.orEmpty() },
+                        hasImage = attachedUri != null || loadedFile?.bitmap != null,
+                        workflowTitle = workflow?.title
+                    ),
                     workflowTag = explicitWorkflowTag ?: workflow?.title ?: "General Studio"
                 ).also { newId ->
                     _activeSessionId.value = newId
@@ -383,7 +471,20 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
                 val historyTurns = priorMessages.map { ChatTurnInput(role = it.role, text = it.content) }
                 val storedMemories = workspaceRepository.getRecentMemoriesOnce().map { it.fact }
 
-                val displayUserContent = promptText.ifBlank { "Analyze attached image" }
+                val displayUserContent = buildString {
+                    if (attachedFile != null) {
+                        append("[File: ${attachedFile.displayName}]")
+                        if (promptText.isNotBlank()) append("\n")
+                    }
+                    append(
+                        promptText.ifBlank {
+                            when {
+                                attachedFile != null -> "Analyze attached file"
+                                else -> "Analyze attached image"
+                            }
+                        }
+                    )
+                }
                 workspaceRepository.addMessage(
                     sessionId = sessionId,
                     role = "user",
@@ -398,6 +499,7 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
                     memoryFacts = storedMemories,
                     honorific = _currentHonorific.value,
                     attachedBitmap = bitmap,
+                    attachedFile = loadedFile,
                     onDelta = { partial ->
                         _streamState.value = AgentStreamState.Streaming(partial)
                     }
@@ -448,6 +550,8 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
                     message = e.localizedMessage ?: "Failed to contact Electron AI.",
                     retryPrompt = promptText
                 )
+            } finally {
+                ephemeralLiveFrame?.recycle()
             }
         }
     }

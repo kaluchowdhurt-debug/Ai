@@ -42,9 +42,9 @@ import androidx.compose.material.icons.outlined.PlaylistAddCheck
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -81,6 +81,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.ChatMessageEntity
+import com.example.data.PendingFileAttachment
 import com.example.data.PromptWorkflowEntity
 import com.example.device.VoiceUiState
 import com.example.ui.AgentStreamState
@@ -107,6 +108,7 @@ fun AgentChatPane(
     streamState: AgentStreamState,
     composerText: String,
     pendingImageUri: Uri?,
+    pendingFile: PendingFileAttachment?,
     activeWorkflow: PromptWorkflowEntity?,
     workflows: List<PromptWorkflowEntity>,
     voiceState: VoiceUiState,
@@ -118,8 +120,10 @@ fun AgentChatPane(
     onRetry: () -> Unit,
     onDismissError: () -> Unit,
     onPickPhoto: () -> Unit,
+    onPickFile: () -> Unit,
     onCapturePhoto: () -> Unit,
     onClearImage: () -> Unit,
+    onClearFile: () -> Unit,
     onHideCommandDock: () -> Unit,
     onDismissWorkflowPicker: () -> Unit,
     onSpeakMessage: (Long, String) -> Unit,
@@ -144,6 +148,7 @@ fun AgentChatPane(
     val hasLiveSpokenPreview = voiceState.isListening && liveSpokenText.isNotEmpty()
     val isDockVisible = commandDockMode != CommandDockMode.HIDDEN ||
         pendingImageUri != null ||
+        pendingFile != null ||
         activeWorkflow != null
 
     LaunchedEffect(messages.size, streamState, hasLiveSpokenPreview) {
@@ -255,23 +260,28 @@ fun AgentChatPane(
             }
         }
 
-        // Voice-summoned command dock — completely hidden unless the user commands text or photo/file upload
+        // Voice-summoned command dock — completely hidden unless the user commands text, photo, or file upload
         AnimatedVisibility(visible = isDockVisible) {
+            val resolvedMode = when {
+                commandDockMode != CommandDockMode.HIDDEN -> commandDockMode
+                pendingFile != null -> CommandDockMode.FILE_UPLOAD
+                pendingImageUri != null -> CommandDockMode.PHOTO_UPLOAD
+                else -> CommandDockMode.TEXT_INPUT
+            }
             CommandComposerDock(
-                mode = if (pendingImageUri != null && commandDockMode == CommandDockMode.HIDDEN) {
-                    CommandDockMode.MEDIA_UPLOAD
-                } else {
-                    commandDockMode
-                },
+                mode = resolvedMode,
                 text = composerText,
                 pendingImageUri = pendingImageUri,
+                pendingFile = pendingFile,
                 activeWorkflow = activeWorkflow,
                 isBusy = streamState is AgentStreamState.Thinking || streamState is AgentStreamState.Streaming,
                 onTextChange = onComposerChange,
                 onSend = onSend,
                 onPickPhoto = onPickPhoto,
+                onPickFile = onPickFile,
                 onCapturePhoto = onCapturePhoto,
                 onClearImage = onClearImage,
+                onClearFile = onClearFile,
                 onClearWorkflow = onClearWorkflow,
                 onHideDock = onHideCommandDock
             )
@@ -644,13 +654,16 @@ private fun CommandComposerDock(
     mode: CommandDockMode,
     text: String,
     pendingImageUri: Uri?,
+    pendingFile: PendingFileAttachment?,
     activeWorkflow: PromptWorkflowEntity?,
     isBusy: Boolean,
     onTextChange: (String) -> Unit,
     onSend: () -> Unit,
     onPickPhoto: () -> Unit,
+    onPickFile: () -> Unit,
     onCapturePhoto: () -> Unit,
     onClearImage: () -> Unit,
+    onClearFile: () -> Unit,
     onClearWorkflow: () -> Unit,
     onHideDock: () -> Unit
 ) {
@@ -667,7 +680,7 @@ private fun CommandComposerDock(
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Column(modifier = Modifier.widthIn(max = 780.dp).fillMaxWidth()) {
-                AnimatedVisibility(visible = activeWorkflow != null || pendingImageUri != null) {
+                AnimatedVisibility(visible = activeWorkflow != null || pendingImageUri != null || pendingFile != null) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -714,6 +727,46 @@ private fun CommandComposerDock(
                             }
                         }
 
+                        if (pendingFile != null) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.55f))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Description,
+                                        contentDescription = null,
+                                        tint = ElectricCyan,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = pendingFile.displayName,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.widthIn(max = 190.dp)
+                                    )
+                                    IconButton(
+                                        onClick = onClearFile,
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Remove file",
+                                            tint = ElectricCyan,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         if (pendingImageUri != null) {
                             Box {
                                 AsyncImage(
@@ -744,7 +797,11 @@ private fun CommandComposerDock(
                     }
                 }
 
-                if (mode == CommandDockMode.TEXT_INPUT || activeWorkflow != null || pendingImageUri != null) {
+                if (mode == CommandDockMode.TEXT_INPUT ||
+                    activeWorkflow != null ||
+                    pendingImageUri != null ||
+                    pendingFile != null
+                ) {
                     OutlinedTextField(
                         value = text,
                         onValueChange = onTextChange,
@@ -753,10 +810,10 @@ private fun CommandComposerDock(
                             .testTag("chat_prompt_input"),
                         placeholder = {
                             Text(
-                                text = if (pendingImageUri != null) {
-                                    "Boliye ya is photo ke baare mein likhiye…"
-                                } else {
-                                    stringResource(R.string.composer_placeholder)
+                                text = when {
+                                    pendingFile != null -> "Boliye ya is file ke baare mein likhiye…"
+                                    pendingImageUri != null -> "Boliye ya is photo ke baare mein likhiye…"
+                                    else -> stringResource(R.string.composer_placeholder)
                                 },
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -790,7 +847,37 @@ private fun CommandComposerDock(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (mode == CommandDockMode.MEDIA_UPLOAD) {
+                        if (mode == CommandDockMode.FILE_UPLOAD) {
+                            Surface(
+                                onClick = onPickFile,
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.5f)),
+                                modifier = Modifier
+                                    .height(44.dp)
+                                    .testTag("attach_file_button")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Description,
+                                        contentDescription = "Choose file",
+                                        tint = ElectricCyan,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(7.dp))
+                                    Text(
+                                        text = "Choose File",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = ElectricCyan
+                                    )
+                                }
+                            }
+                        }
+
+                        if (mode == CommandDockMode.PHOTO_UPLOAD) {
                             Surface(
                                 onClick = onPickPhoto,
                                 shape = RoundedCornerShape(12.dp),
@@ -812,7 +899,7 @@ private fun CommandComposerDock(
                                     )
                                     Spacer(Modifier.width(6.dp))
                                     Text(
-                                        text = "Photo / File",
+                                        text = "Photo",
                                         style = MaterialTheme.typography.labelLarge,
                                         color = ElectricCyan
                                     )
@@ -861,7 +948,7 @@ private fun CommandComposerDock(
                         }
                     }
 
-                    val canSend = !isBusy && (text.isNotBlank() || pendingImageUri != null)
+                    val canSend = !isBusy && (text.isNotBlank() || pendingImageUri != null || pendingFile != null)
                     Surface(
                         modifier = Modifier
                             .size(48.dp)

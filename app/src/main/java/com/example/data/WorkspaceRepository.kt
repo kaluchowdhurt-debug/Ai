@@ -4,12 +4,29 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.max
+
+data class PendingFileAttachment(
+    val uri: Uri,
+    val displayName: String,
+    val mimeType: String,
+    val sizeBytes: Long
+)
+
+data class LoadedFilePayload(
+    val displayName: String,
+    val mimeType: String,
+    val textContent: String? = null,
+    val inlineBytes: ByteArray? = null,
+    val bitmap: Bitmap? = null,
+    val savedImagePath: String? = null
+)
 
 class WorkspaceRepository(
     private val context: Context,
@@ -304,6 +321,111 @@ class WorkspaceRepository(
             scaled
         } else {
             decoded
+        }
+    }
+
+    suspend fun inspectFileUri(uri: Uri): PendingFileAttachment? = withContext(Dispatchers.IO) {
+        try {
+            val resolver = context.contentResolver
+            var name = "Attached_File"
+            var size = 0L
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0) {
+                        val queried = cursor.getString(nameIdx)
+                        if (!queried.isNullOrBlank()) name = queried
+                    }
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        size = cursor.getLong(sizeIdx)
+                    }
+                }
+            }
+            val mime = resolver.getType(uri) ?: guessMimeTypeFromName(name)
+            PendingFileAttachment(
+                uri = uri,
+                displayName = name,
+                mimeType = mime,
+                sizeBytes = size
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    suspend fun loadFilePayload(attachment: PendingFileAttachment): LoadedFilePayload? =
+        withContext(Dispatchers.IO) {
+            try {
+                val mime = attachment.mimeType.lowercase()
+                val lowerName = attachment.displayName.lowercase()
+
+                // 1. If user picked an image via the file picker, handle it as a compressed visual attachment
+                if (mime.startsWith("image/")) {
+                    val saved = persistCompressedAttachment(attachment.uri) ?: return@withContext null
+                    return@withContext LoadedFilePayload(
+                        displayName = attachment.displayName,
+                        mimeType = "image/jpeg",
+                        bitmap = saved.second,
+                        savedImagePath = saved.first
+                    )
+                }
+
+                // 2. Text & code files -> read UTF-8 cleanly (up to 40,000 chars)
+                val isTextFile = mime.startsWith("text/") ||
+                    mime in setOf("application/json", "application/xml", "application/javascript") ||
+                    lowerName.endsWith(".txt") || lowerName.endsWith(".md") ||
+                    lowerName.endsWith(".json") || lowerName.endsWith(".csv") ||
+                    lowerName.endsWith(".xml") || lowerName.endsWith(".html") ||
+                    lowerName.endsWith(".kt") || lowerName.endsWith(".java") ||
+                    lowerName.endsWith(".py") || lowerName.endsWith(".js") ||
+                    lowerName.endsWith(".ts") || lowerName.endsWith(".c") ||
+                    lowerName.endsWith(".cpp") || lowerName.endsWith(".gradle") ||
+                    lowerName.endsWith(".yml") || lowerName.endsWith(".yaml") ||
+                    lowerName.endsWith(".log") || lowerName.endsWith(".sql")
+
+                if (isTextFile) {
+                    val text = context.contentResolver.openInputStream(attachment.uri)?.use { stream ->
+                        stream.bufferedReader(Charsets.UTF_8).readText().take(40_000)
+                    }.orEmpty()
+                    return@withContext LoadedFilePayload(
+                        displayName = attachment.displayName,
+                        mimeType = mime,
+                        textContent = text
+                    )
+                }
+
+                // 3. PDF / audio / supported inline media (cap at 6MB to stay well under 20MB limit)
+                val maxBytes = 6 * 1024 * 1024
+                val bytes = context.contentResolver.openInputStream(attachment.uri)?.use { stream ->
+                    val buffer = stream.readBytes()
+                    if (buffer.size <= maxBytes) buffer else buffer.copyOf(maxBytes)
+                } ?: return@withContext null
+
+                LoadedFilePayload(
+                    displayName = attachment.displayName,
+                    mimeType = mime.ifBlank { "application/octet-stream" },
+                    inlineBytes = bytes
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+    private fun guessMimeTypeFromName(name: String): String {
+        val lower = name.lowercase()
+        return when {
+            lower.endsWith(".pdf") -> "application/pdf"
+            lower.endsWith(".txt") || lower.endsWith(".log") -> "text/plain"
+            lower.endsWith(".md") -> "text/markdown"
+            lower.endsWith(".csv") -> "text/csv"
+            lower.endsWith(".json") -> "application/json"
+            lower.endsWith(".html") || lower.endsWith(".htm") -> "text/html"
+            lower.endsWith(".xml") -> "application/xml"
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
+            lower.endsWith(".png") -> "image/png"
+            lower.endsWith(".webp") -> "image/webp"
+            else -> "application/octet-stream"
         }
     }
 }

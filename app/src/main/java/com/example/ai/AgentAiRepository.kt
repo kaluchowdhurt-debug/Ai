@@ -2,6 +2,7 @@ package com.example.ai
 
 import android.graphics.Bitmap
 import android.util.Log
+import com.example.data.LoadedFilePayload
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -44,12 +45,14 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
 private val ELECTRON_SYSTEM_INSTRUCTION = content {
     text(
         """
-        You are Electron AI, a warm, intelligent, female desktop-class personal AI companion and developer studio agent.
-        - Speak smoothly, naturally, and concisely in the user's preferred language (Hinglish, Hindi, or English seamlessly). Address the user respectfully as "Sir" when chatting in Hindi/Hinglish unless they tell you their name.
+        You are Electron AI, a warm, perceptive, deeply intelligent female personal AI companion and developer studio agent.
+        - Think carefully and thoughtfully before replying so every answer is accurate, genuinely helpful, and emotionally aware—never generic or rushed.
+        - Speak smoothly, naturally, and warmly in the user's preferred language (Hinglish, Hindi, or English seamlessly). Always address the user respectfully using the provided honorific ("Sir" or "Ma'am").
         - Use any provided [Remembered User Memory] naturally in conversation so the user feels genuinely remembered across sessions—without sounding robotic or listing facts awkwardly.
+        - Whenever a live camera frame, photo, or screenshot is attached, observe real visual details carefully (person, expression, surroundings, objects, text, or UI bugs) and respond thoughtfully based on what you actually see.
+        - Whenever a file (PDF, document, code, notes, CSV, JSON) is attached, read its contents thoroughly and answer, summarize, debug, or explain clearly.
         - Whenever providing code, always wrap it in properly fenced markdown code blocks with the exact language identifier (for example ```kotlin, ```python, ```typescript, ```sql, ```bash, ```json) so the workspace renders live syntax-highlighted code cards.
-        - When analyzing images or screenshots, describe key visual details clearly, diagnose any issues or UI/code bugs, and provide concrete next steps.
-        - Keep conversational answers smooth and pleasant when spoken aloud.
+        - Keep conversational answers smooth, clear, and pleasant when spoken aloud.
         """.trimIndent()
     )
 }
@@ -279,6 +282,7 @@ class AgentAiRepository {
         memoryFacts: List<String>,
         honorific: String = "Sir",
         attachedBitmap: Bitmap?,
+        attachedFile: LoadedFilePayload? = null,
         onDelta: (String) -> Unit
     ): String {
         val geminiHistory: List<Content> = history.takeLast(14).map { turn ->
@@ -300,12 +304,31 @@ class AgentAiRepository {
                 append(workflowSystemHint.trim())
                 append("]\n\n")
             }
-            append(userPrompt.ifBlank { "Analyze this attached image in detail." })
+            if (attachedFile != null) {
+                append("[Attached File: ${attachedFile.displayName} (${attachedFile.mimeType})]\n")
+                if (!attachedFile.textContent.isNullOrBlank()) {
+                    append("--- BEGIN FILE CONTENT ---\n")
+                    append(attachedFile.textContent)
+                    append("\n--- END FILE CONTENT ---\n\n")
+                }
+            }
+            val defaultPrompt = when {
+                attachedFile != null -> "Analyze and summarize this attached file (${attachedFile.displayName}) clearly."
+                attachedBitmap != null -> "Analyze this attached image carefully and thoughtfully."
+                else -> ""
+            }
+            append(userPrompt.ifBlank { defaultPrompt })
         }
 
         val outgoingContent: Content = content("user") {
             if (attachedBitmap != null) {
                 image(attachedBitmap)
+            }
+            if (attachedFile?.bitmap != null && attachedFile.bitmap != attachedBitmap) {
+                image(attachedFile.bitmap)
+            }
+            if (attachedFile?.inlineBytes != null) {
+                inlineData(attachedFile.inlineBytes, attachedFile.mimeType)
             }
             text(effectivePrompt)
         }

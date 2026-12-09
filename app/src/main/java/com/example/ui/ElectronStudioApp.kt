@@ -100,6 +100,7 @@ fun ElectronStudioApp(
     val workflows by viewModel.workflows.collectAsStateWithLifecycle()
     val composerText by viewModel.composerText.collectAsStateWithLifecycle()
     val pendingImageUri by viewModel.pendingImageUri.collectAsStateWithLifecycle()
+    val pendingFile by viewModel.pendingFile.collectAsStateWithLifecycle()
     val activeWorkflow by viewModel.activeWorkflow.collectAsStateWithLifecycle()
     val commandDockMode by viewModel.commandDockMode.collectAsStateWithLifecycle()
     val streamState by viewModel.streamState.collectAsStateWithLifecycle()
@@ -112,7 +113,10 @@ fun ElectronStudioApp(
     val latestSection by rememberUpdatedState(activeSection)
     val latestHonorific by rememberUpdatedState(currentHonorific)
     val latestDockVisible by rememberUpdatedState(
-        commandDockMode != CommandDockMode.HIDDEN || pendingImageUri != null || activeWorkflow != null
+        commandDockMode != CommandDockMode.HIDDEN ||
+            pendingImageUri != null ||
+            pendingFile != null ||
+            activeWorkflow != null
     )
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -147,6 +151,24 @@ fun ElectronStudioApp(
         photoPickerLauncher.launch(
             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
         )
+    }
+
+    // Zero-permission System File / Document Picker (SAF OpenDocument)
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            viewModel.attachFile(uri) { fileName ->
+                voiceControllerRef?.speakQuickConfirmation(
+                    "Ji $latestHonorific, file attach ho gayi hai, boliye is file ke baare mein kya karna hai?"
+                )
+            }
+        }
+    }
+
+    val launchFilePicker = {
+        skipNextReturnGreeting = true
+        filePickerLauncher.launch(arrayOf("*/*"))
     }
 
     // Camera TakePicture launcher + runtime permission
@@ -193,13 +215,14 @@ fun ElectronStudioApp(
     }
 
     val latestLaunchPhotoPicker by rememberUpdatedState(launchPhotoPicker)
+    val latestLaunchFilePicker by rememberUpdatedState(launchFilePicker)
     val latestLaunchCamera by rememberUpdatedState(launchCamera)
 
     val voiceController = remember(context) {
         VoiceController(
             context = context,
             onFinalTranscript = { transcript ->
-                when (VoiceCommandParser.parse(transcript, isDockCurrentlyVisible = latestDockVisible)) {
+                when (val command = VoiceCommandParser.parse(transcript, isDockCurrentlyVisible = latestDockVisible)) {
                     VoiceUiCommand.OpenTextComposer -> {
                         viewModel.setCommandDockMode(CommandDockMode.TEXT_INPUT)
                         voiceControllerRef?.speakQuickConfirmation(
@@ -207,13 +230,18 @@ fun ElectronStudioApp(
                         )
                     }
 
+                    VoiceUiCommand.OpenFileUpload -> {
+                        viewModel.setCommandDockMode(CommandDockMode.FILE_UPLOAD)
+                        latestLaunchFilePicker()
+                    }
+
                     VoiceUiCommand.OpenPhotoUpload -> {
-                        viewModel.setCommandDockMode(CommandDockMode.MEDIA_UPLOAD)
+                        viewModel.setCommandDockMode(CommandDockMode.PHOTO_UPLOAD)
                         latestLaunchPhotoPicker()
                     }
 
                     VoiceUiCommand.OpenCameraCapture -> {
-                        viewModel.setCommandDockMode(CommandDockMode.MEDIA_UPLOAD)
+                        viewModel.setCommandDockMode(CommandDockMode.PHOTO_UPLOAD)
                         latestLaunchCamera()
                     }
 
@@ -229,6 +257,13 @@ fun ElectronStudioApp(
                         voiceControllerRef?.speakQuickConfirmation(
                             "Ji $latestHonorific, hide kar diya hai."
                         )
+                    }
+
+                    is VoiceUiCommand.LiveLookAndAnswer -> {
+                        scope.launch {
+                            val liveFrame = FrontCameraSnapshotHelper.captureSingleFrame(context, lifecycleOwner)
+                            viewModel.submitLiveVisualVoiceQuery(command.prompt, liveFrame)
+                        }
                     }
 
                     null -> {
@@ -254,7 +289,10 @@ fun ElectronStudioApp(
 
     val isAgentBusy = streamState is AgentStreamState.Thinking ||
         streamState is AgentStreamState.Streaming ||
-        isPreparingGreeting
+        isPreparingGreeting ||
+        pendingGreeting != null ||
+        voiceState.isSpeakingGreeting ||
+        voiceState.speakingMessageId != null
 
     // Keep Electron continuously awake & listening like a human whenever in foreground on Chat
     LaunchedEffect(
@@ -440,6 +478,7 @@ fun ElectronStudioApp(
                             streamState = streamState,
                             composerText = composerText,
                             pendingImageUri = pendingImageUri,
+                            pendingFile = pendingFile,
                             activeWorkflow = activeWorkflow,
                             workflows = workflows,
                             voiceState = voiceState,
@@ -455,8 +494,10 @@ fun ElectronStudioApp(
                             },
                             onDismissError = viewModel::dismissStreamError,
                             onPickPhoto = launchPhotoPicker,
+                            onPickFile = launchFilePicker,
                             onCapturePhoto = launchCamera,
                             onClearImage = { viewModel.attachImage(null) },
+                            onClearFile = { viewModel.attachFile(null) },
                             onHideCommandDock = viewModel::hideCommandDock,
                             onDismissWorkflowPicker = { showWorkflowPicker = false },
                             onSpeakMessage = { id, text -> voiceController.speakMessage(id, text) },
