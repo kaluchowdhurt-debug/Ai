@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -49,6 +50,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.device.ElectronLaunchSoundEngine
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.SoftCobalt
 import kotlin.math.PI
@@ -74,6 +76,14 @@ fun ElectronLaunchIntro(
     modifier: Modifier = Modifier
 ) {
     var elapsedSec by remember { mutableFloatStateOf(0f) }
+    val soundEngine = remember { ElectronLaunchSoundEngine() }
+
+    DisposableEffect(soundEngine) {
+        soundEngine.playDangerIgnition()
+        onDispose {
+            soundEngine.stop()
+        }
+    }
 
     LaunchedEffect(Unit) {
         var startNanos = 0L
@@ -83,6 +93,7 @@ fun ElectronLaunchIntro(
                 elapsedSec = ((now - startNanos) / 1_000_000_000f).coerceAtLeast(0f)
             }
         }
+        soundEngine.stop()
         onFinished()
     }
 
@@ -134,6 +145,7 @@ fun ElectronLaunchIntro(
                 interactionSource = interactionSource,
                 indication = null
             ) {
+                soundEngine.stop()
                 onFinished()
             }
             .testTag("electron_launch_intro")

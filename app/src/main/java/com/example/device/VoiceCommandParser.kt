@@ -11,6 +11,7 @@ sealed interface VoiceUiCommand {
     data object DisableBackgroundMode : VoiceUiCommand
     data object StopSpeakingOnly : VoiceUiCommand
     data object SetLiveWallpaper : VoiceUiCommand
+    data object OpenPermissionsHub : VoiceUiCommand
     data class LiveLookAndAnswer(val prompt: String) : VoiceUiCommand
 }
 
@@ -40,6 +41,11 @@ object VoiceCommandParser {
         // 2. 3D Rotating Live Wallpaper on mobile home screen
         if (matchesSetLiveWallpaper(text)) {
             return VoiceUiCommand.SetLiveWallpaper
+        }
+
+        // 2b. Permissions / All-Time Active Settings Hub
+        if (matchesPermissionsHub(text)) {
+            return VoiceUiCommand.OpenPermissionsHub
         }
 
         // 3. Pure "stop / quiet / chup" command
@@ -109,6 +115,16 @@ object VoiceCommandParser {
             text.contains(it)
         }
         return hasWallpaper && hasLogoOr3d
+    }
+
+    private fun matchesPermissionsHub(text: String): Boolean {
+        val hasPerm = listOf("permission", "permissions", "setting", "settings", "battery", "accessibility", "परमिशन", "सेटिंग").any {
+            text.contains(it)
+        }
+        val hasAction = listOf("khol", "open", "dikha", "show", "active", "all time", "background", "allow", "खोल", "दिखा").any {
+            text.contains(it)
+        }
+        return hasPerm && hasAction
     }
 
     private fun matchesStopSpeakingOnly(text: String): Boolean {

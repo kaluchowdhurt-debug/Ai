@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.RecordVoiceOver
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -80,6 +81,7 @@ fun WorkspaceSidebarContent(
     onToggleHandsFree: () -> Unit,
     onToggleBackgroundActive: () -> Unit,
     onOpenLiveWallpaper: () -> Unit,
+    onOpenPermissionsHub: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -424,6 +426,54 @@ fun WorkspaceSidebarContent(
                             text = "SET 3D",
                             style = MonoBadgeStyle,
                             color = ElectricCyan,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = StudioHairline)
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onOpenPermissionsHub)
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                        .testTag("sidebar_permissions_hub_button"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Tune,
+                            contentDescription = null,
+                            tint = AgentEmerald,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = "All-Time Active Setup",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Permissions & battery settings",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = AgentEmerald.copy(alpha = 0.16f)
+                    ) {
+                        Text(
+                            text = "SETUP",
+                            style = MonoBadgeStyle,
+                            color = AgentEmerald,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                         )
                     }

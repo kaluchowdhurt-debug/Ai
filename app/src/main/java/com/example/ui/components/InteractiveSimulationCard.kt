@@ -236,6 +236,46 @@ private fun computeSimulationResult(operation: String, values: List<Double>): St
     val b = values.getOrElse(1) { 0.0 }
     val c = values.getOrElse(2) { 0.0 }
 
+    when (operation) {
+        "even_odd" -> {
+            val n = a.toLong()
+            return if (n % 2L == 0L) "Even" else "Odd"
+        }
+        "prime_check" -> {
+            val n = a.toLong()
+            if (n < 2L) return "Not Prime"
+            var i = 2L
+            while (i * i <= n) {
+                if (n % i == 0L) return "Not Prime"
+                i++
+            }
+            return "Prime"
+        }
+        "table", "multiplication_table" -> {
+            val n = a.toLong()
+            return (1..10).joinToString("\n") { k -> "$n x $k = ${n * k}" }
+        }
+        "fibonacci" -> {
+            val count = a.toInt().coerceIn(1, 15)
+            val seq = mutableListOf<Long>()
+            var f0 = 0L
+            var f1 = 1L
+            repeat(count) {
+                seq.add(f0)
+                val next = f0 + f1
+                f0 = f1
+                f1 = next
+            }
+            return seq.joinToString(", ")
+        }
+        "reverse_number" -> {
+            val n = a.toLong()
+            val sign = if (n < 0) "-" else ""
+            val rev = kotlin.math.abs(n).toString().reversed().trimStart('0').ifEmpty { "0" }
+            return "$sign$rev"
+        }
+    }
+
     val result: Double? = when (operation) {
         "add", "sum", "plus" -> values.sum()
         "subtract", "sub", "minus" -> a - b
@@ -244,9 +284,13 @@ private fun computeSimulationResult(operation: String, values: List<Double>): St
         "power", "pow" -> a.pow(b.coerceIn(-10.0, 20.0))
         "percent", "percentage" -> if (b == 0.0) null else (a / b) * 100.0
         "celsius_to_fahrenheit", "c_to_f" -> (a * 9.0 / 5.0) + 32.0
+        "fahrenheit_to_celsius", "f_to_c" -> (a - 32.0) * 5.0 / 9.0
         "circle_area" -> PI * a * a
         "rectangle_area" -> a * b
         "simple_interest", "si" -> (a * b * c) / 100.0
+        "bmi" -> if (b <= 0.0) null else a / (b * b)
+        "average", "avg" -> if (values.isEmpty()) 0.0 else values.sum() / values.size
+        "discount" -> a - (a * b / 100.0)
         "factorial" -> {
             val n = a.toInt().coerceIn(0, 20)
             var fact = 1L

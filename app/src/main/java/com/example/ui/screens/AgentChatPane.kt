@@ -134,30 +134,27 @@ fun AgentChatPane(
         else -> ElectronCoreMode.IDLE
     }
 
-    val isTextChatMode = commandDockMode == CommandDockMode.TEXT_INPUT
     // Auto-hide dock after upload: dock ONLY shows when explicitly in TEXT/PHOTO/FILE mode or workflow active
     val isDockVisible = commandDockMode != CommandDockMode.HIDDEN || activeWorkflow != null
     val hasQueuedAttachmentWhileDockHidden = !isDockVisible && (pendingImageUri != null || pendingFile != null)
 
-    val visibleMessages = remember(messages, isTextChatMode) {
-        messages.filter { msg ->
-            if (msg.role != "user") {
-                true // Always show Electron's replies cleanly without bulky outer boxes
-            } else {
-                isTextChatMode ||
-                    !msg.imagePath.isNullOrBlank() ||
-                    msg.content.startsWith("[File: ")
-            }
-        }
-    }
+    // ALWAYS show EVERY user question (spoken or typed) and EVERY Electron reply
+    val visibleMessages = messages
+    val livePartial = voiceState.partialTranscript.trim()
 
     val hasConversationContent = visibleMessages.isNotEmpty() ||
+        livePartial.isNotEmpty() ||
+        streamState is AgentStreamState.Thinking ||
         streamState is AgentStreamState.Streaming ||
         streamState is AgentStreamState.Error
 
-    LaunchedEffect(visibleMessages.size, streamState) {
-        val total = visibleMessages.size +
-            (if (streamState is AgentStreamState.Streaming || streamState is AgentStreamState.Error) 1 else 0)
+    LaunchedEffect(visibleMessages.size, streamState, livePartial) {
+        val extras = (if (livePartial.isNotEmpty()) 1 else 0) +
+            (if (streamState is AgentStreamState.Thinking ||
+                streamState is AgentStreamState.Streaming ||
+                streamState is AgentStreamState.Error
+            ) 1 else 0)
+        val total = visibleMessages.size + extras
         if (total > 0) {
             listState.animateScrollToItem(total - 1)
         }
@@ -176,16 +173,16 @@ fun AgentChatPane(
                 .fillMaxWidth(),
             contentAlignment = Alignment.Center
         ) {
-            // Always-alive 3D Electron Core centerpiece — tap anytime to interrupt & talk
+            // Always-alive 3D Electron Core centerpiece — constantly moving in 3D, tap anytime to talk
             Electron3DCore(
                 mode = coreMode,
                 audioLevel = voiceState.audioLevel,
-                ambientAlpha = if (hasConversationContent) 0.24f else 1f,
+                ambientAlpha = if (hasConversationContent) 0.34f else 1f,
                 interactive = true,
                 onTapCore = onTapCore,
                 modifier = Modifier
-                    .fillMaxWidth(if (hasConversationContent) 0.70f else 0.88f)
-                    .widthIn(max = if (hasConversationContent) 270.dp else 340.dp)
+                    .fillMaxWidth(if (hasConversationContent) 0.72f else 0.90f)
+                    .widthIn(max = if (hasConversationContent) 280.dp else 348.dp)
                     .aspectRatio(1f)
                     .align(Alignment.Center)
             )
@@ -209,7 +206,7 @@ fun AgentChatPane(
                         if (msg.role == "user") {
                             SleekUserPill(
                                 message = msg,
-                                showTextPill = isTextChatMode
+                                showTextPill = true
                             )
                         } else {
                             BorderlessAgentReply(
@@ -221,7 +218,44 @@ fun AgentChatPane(
                         }
                     }
 
+                    if (livePartial.isNotEmpty()) {
+                        item(key = "live_voice_partial") {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = SoftCobaltContainer.copy(alpha = 0.72f),
+                                    border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.55f))
+                                ) {
+                                    Text(
+                                        text = "$livePartial…",
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = InkPrimary,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     when (streamState) {
+                        is AgentStreamState.Thinking -> {
+                            item(key = "thinking_indicator") {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = "Electron soch rahi hai…",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = ElectricCyan.copy(alpha = 0.9f)
+                                    )
+                                }
+                            }
+                        }
+
                         is AgentStreamState.Streaming -> {
                             item(key = "streaming_reply") {
                                 BorderlessStreamingReply(

@@ -1,9 +1,11 @@
 package com.example.ui
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -29,6 +31,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -46,6 +49,7 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -75,6 +79,7 @@ import com.example.device.FrontCameraSnapshotHelper
 import com.example.device.VoiceCommandParser
 import com.example.device.VoiceController
 import com.example.device.VoiceUiCommand
+import com.example.ui.components.AlwaysOnPermissionsSheet
 import com.example.ui.components.ElectronLaunchIntro
 import com.example.ui.components.SpinningElectron3DLogo
 import com.example.ui.screens.AgentChatPane
@@ -109,15 +114,15 @@ fun ElectronStudioApp(
     val pendingFile by viewModel.pendingFile.collectAsStateWithLifecycle()
     val activeWorkflow by viewModel.activeWorkflow.collectAsStateWithLifecycle()
     val commandDockMode by viewModel.commandDockMode.collectAsStateWithLifecycle()
-    val streamState by viewModel.streamState.collectAsStateWithLifecycle()
+    // Keep real-time voice/stream/background flows active even while minimized so Background Active replies speak immediately!
+    val streamState by viewModel.streamState.collectAsState()
     val planGenState by viewModel.planGenState.collectAsStateWithLifecycle()
-    val pendingGreeting by viewModel.pendingGreeting.collectAsStateWithLifecycle()
-    val currentHonorific by viewModel.currentHonorific.collectAsStateWithLifecycle()
+    val pendingGreeting by viewModel.pendingGreeting.collectAsState()
+    val currentHonorific by viewModel.currentHonorific.collectAsState()
     val faceVerified by viewModel.faceVerified.collectAsStateWithLifecycle()
-    val isPreparingGreeting by viewModel.isPreparingGreeting.collectAsStateWithLifecycle()
-    val isBackgroundActive by ElectronBackgroundService.isRunning.collectAsStateWithLifecycle()
+    val isPreparingGreeting by viewModel.isPreparingGreeting.collectAsState()
+    val isBackgroundActive by ElectronBackgroundService.isRunning.collectAsState()
 
-    val latestSection by rememberUpdatedState(activeSection)
     val latestHonorific by rememberUpdatedState(currentHonorific)
     val latestDockVisible by rememberUpdatedState(
         commandDockMode != CommandDockMode.HIDDEN ||
@@ -128,6 +133,7 @@ fun ElectronStudioApp(
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var showWorkflowPicker by remember { mutableStateOf(false) }
+    var showPermissionsHub by remember { mutableStateOf(false) }
     var showLaunchIntro by rememberSaveable { mutableStateOf(true) }
     var isAppInForeground by remember { mutableStateOf(false) }
     var skipNextReturnGreeting by remember { mutableStateOf(false) }
@@ -137,6 +143,23 @@ fun ElectronStudioApp(
                 context,
                 Manifest.permission.RECORD_AUDIO
             ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var hasCameraPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var hasNotificationPermission by remember {
+        mutableStateOf(
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
         )
     }
 
@@ -236,10 +259,28 @@ fun ElectronStudioApp(
         }
     }
 
+    val singleMicPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasAudioPermission = granted
+        if (!granted) {
+            scope.launch {
+                snackbarHostState.showSnackbar(context.getString(R.string.permission_audio_denied))
+            }
+        }
+    }
+
+    val singleCameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasCameraPermission = granted
+    }
+
     var pendingBgVoiceConfirm by remember { mutableStateOf(false) }
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
-    ) { _ ->
+    ) { granted ->
+        hasNotificationPermission = granted || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
         ElectronBackgroundService.start(context)
         if (pendingBgVoiceConfirm) {
             pendingBgVoiceConfirm = false
@@ -367,6 +408,13 @@ fun ElectronStudioApp(
                         }
                     }
 
+                    VoiceUiCommand.OpenPermissionsHub -> {
+                        showPermissionsHub = true
+                        voiceControllerRef?.speakQuickConfirmation(
+                            "Ji $latestHonorific, All-Time Active aur permission setup open kar diya hai."
+                        )
+                    }
+
                     is VoiceUiCommand.LiveLookAndAnswer -> {
                         scope.launch {
                             val liveFrame = FrontCameraSnapshotHelper.captureSingleFrame(context, lifecycleOwner)
@@ -387,7 +435,7 @@ fun ElectronStudioApp(
     DisposableEffect(voiceController) {
         onDispose { voiceController.release() }
     }
-    val voiceState by voiceController.state.collectAsStateWithLifecycle()
+    val voiceState by voiceController.state.collectAsState()
 
     // Speaking replies runs its own hardware-AEC barge-in monitor so user can interrupt mid-reply
     val isAgentBusy = streamState is AgentStreamState.Thinking ||
@@ -448,6 +496,12 @@ fun ElectronStudioApp(
                         context,
                         Manifest.permission.CAMERA
                     ) == PackageManager.PERMISSION_GRANTED
+                    hasCameraPermission = hasCamera
+                    hasNotificationPermission = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                        ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) == PackageManager.PERMISSION_GRANTED
 
                     if (skipNextReturnGreeting) {
                         skipNextReturnGreeting = false
@@ -565,6 +619,10 @@ fun ElectronStudioApp(
                         snackbarHostState.showSnackbar("Live wallpaper picker not supported on this device.")
                     }
                 }
+            },
+            onOpenPermissionsHub = {
+                if (closeDrawerOnAction) scope.launch { drawerState.close() }
+                showPermissionsHub = true
             }
         )
     }
@@ -582,6 +640,7 @@ fun ElectronStudioApp(
                     showMenuButton = isCompact,
                     isChatSection = activeSection == WorkspaceSection.CHAT,
                     onOpenSidebar = { scope.launch { drawerState.open() } },
+                    onOpenPermissionsHub = { showPermissionsHub = true },
                     onNewSession = { viewModel.startNewSession() }
                 )
             }
@@ -700,6 +759,54 @@ fun ElectronStudioApp(
             }
         }
 
+        if (showPermissionsHub) {
+            AlwaysOnPermissionsSheet(
+                hasMicPermission = hasAudioPermission,
+                hasCameraPermission = hasCameraPermission,
+                hasNotificationPermission = hasNotificationPermission,
+                isBackgroundActive = isBackgroundActive,
+                onRequestMic = {
+                    skipNextReturnGreeting = true
+                    singleMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                },
+                onRequestCamera = {
+                    skipNextReturnGreeting = true
+                    singleCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                },
+                onRequestNotifications = {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        skipNextReturnGreeting = true
+                        pendingBgVoiceConfirm = false
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                },
+                onToggleBackgroundActive = {
+                    if (isBackgroundActive) disableBackgroundMode(false) else enableBackgroundMode(false)
+                },
+                onOpenAppBatterySettings = {
+                    skipNextReturnGreeting = true
+                    showPermissionsHub = false
+                    try {
+                        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.fromParts("package", context.packageName, null)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(intent)
+                    } catch (_: Exception) {
+                        scope.launch {
+                            snackbarHostState.showSnackbar("Open Android Settings → Apps → Electron AI → Battery")
+                        }
+                    }
+                },
+                onOpenLiveWallpaper = {
+                    skipNextReturnGreeting = true
+                    showPermissionsHub = false
+                    ElectronLiveWallpaperService.openWallpaperPicker(context)
+                },
+                onDismiss = { showPermissionsHub = false }
+            )
+        }
+
         if (showLaunchIntro) {
             ElectronLaunchIntro(
                 onFinished = { showLaunchIntro = false },
@@ -717,6 +824,7 @@ private fun StudioTopChromeBar(
     showMenuButton: Boolean,
     isChatSection: Boolean,
     onOpenSidebar: () -> Unit,
+    onOpenPermissionsHub: () -> Unit,
     onNewSession: () -> Unit
 ) {
     Column(
@@ -795,6 +903,18 @@ private fun StudioTopChromeBar(
             }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = onOpenPermissionsHub,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("topbar_permissions_hub_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Tune,
+                        contentDescription = "All-Time Active & Permissions",
+                        tint = if (isBackgroundActive) AgentEmerald else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 if (isChatSection) {
                     IconButton(
                         onClick = onNewSession,
