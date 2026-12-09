@@ -3,6 +3,7 @@ package com.example.ui
 import android.Manifest
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -50,6 +51,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,10 +69,14 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
 import com.example.device.CameraCaptureHelper
+import com.example.device.ElectronBackgroundService
+import com.example.device.ElectronLiveWallpaperService
 import com.example.device.FrontCameraSnapshotHelper
 import com.example.device.VoiceCommandParser
 import com.example.device.VoiceController
 import com.example.device.VoiceUiCommand
+import com.example.ui.components.ElectronLaunchIntro
+import com.example.ui.components.SpinningElectron3DLogo
 import com.example.ui.screens.AgentChatPane
 import com.example.ui.screens.PlannerNotesPane
 import com.example.ui.screens.WorkflowsPane
@@ -109,6 +115,7 @@ fun ElectronStudioApp(
     val currentHonorific by viewModel.currentHonorific.collectAsStateWithLifecycle()
     val faceVerified by viewModel.faceVerified.collectAsStateWithLifecycle()
     val isPreparingGreeting by viewModel.isPreparingGreeting.collectAsStateWithLifecycle()
+    val isBackgroundActive by ElectronBackgroundService.isRunning.collectAsStateWithLifecycle()
 
     val latestSection by rememberUpdatedState(activeSection)
     val latestHonorific by rememberUpdatedState(currentHonorific)
@@ -121,6 +128,7 @@ fun ElectronStudioApp(
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var showWorkflowPicker by remember { mutableStateOf(false) }
+    var showLaunchIntro by rememberSaveable { mutableStateOf(true) }
     var isAppInForeground by remember { mutableStateOf(false) }
     var skipNextReturnGreeting by remember { mutableStateOf(false) }
     var hasAudioPermission by remember {
@@ -228,9 +236,72 @@ fun ElectronStudioApp(
         }
     }
 
+    var pendingBgVoiceConfirm by remember { mutableStateOf(false) }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        ElectronBackgroundService.start(context)
+        if (pendingBgVoiceConfirm) {
+            pendingBgVoiceConfirm = false
+            voiceControllerRef?.speakQuickConfirmation(
+                "Ji $latestHonorific, background mode active kar diya hai. Ab main background mein bhi aapki baat sunoongi."
+            )
+        } else {
+            scope.launch { snackbarHostState.showSnackbar("Background Active mode ON") }
+        }
+    }
+
+    val enableBackgroundMode: (Boolean) -> Unit = { confirmByVoice ->
+        val hasAudio = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasAudio) {
+            scope.launch {
+                snackbarHostState.showSnackbar("Microphone permission required for Background Active mode.")
+            }
+            if (confirmByVoice) {
+                voiceControllerRef?.speakQuickConfirmation(
+                    "$latestHonorific, background mode ke liye microphone permission allow kijiye."
+                )
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            skipNextReturnGreeting = true
+            pendingBgVoiceConfirm = confirmByVoice
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            ElectronBackgroundService.start(context)
+            if (confirmByVoice) {
+                voiceControllerRef?.speakQuickConfirmation(
+                    "Ji $latestHonorific, background mode active kar diya hai. Ab main background mein bhi aapki baat sunoongi."
+                )
+            } else {
+                scope.launch { snackbarHostState.showSnackbar("Background Active mode ON") }
+            }
+        }
+    }
+
+    val disableBackgroundMode: (Boolean) -> Unit = { confirmByVoice ->
+        ElectronBackgroundService.stop(context)
+        if (confirmByVoice) {
+            voiceControllerRef?.speakQuickConfirmation(
+                "Ji $latestHonorific, background mode band kar diya hai."
+            )
+        } else {
+            scope.launch { snackbarHostState.showSnackbar("Background Active mode OFF") }
+        }
+    }
+
     val latestLaunchPhotoPicker by rememberUpdatedState(launchPhotoPicker)
     val latestLaunchFilePicker by rememberUpdatedState(launchFilePicker)
     val latestLaunchCamera by rememberUpdatedState(launchCamera)
+    val latestEnableBackgroundMode by rememberUpdatedState(enableBackgroundMode)
+    val latestDisableBackgroundMode by rememberUpdatedState(disableBackgroundMode)
 
     val voiceController = remember(context) {
         VoiceController(
@@ -273,6 +344,29 @@ fun ElectronStudioApp(
                         )
                     }
 
+                    VoiceUiCommand.EnableBackgroundMode -> {
+                        latestEnableBackgroundMode(true)
+                    }
+
+                    VoiceUiCommand.DisableBackgroundMode -> {
+                        latestDisableBackgroundMode(true)
+                    }
+
+                    VoiceUiCommand.StopSpeakingOnly -> {
+                        voiceControllerRef?.stopSpeaking()
+                        viewModel.cancelActiveResponse()
+                    }
+
+                    VoiceUiCommand.SetLiveWallpaper -> {
+                        skipNextReturnGreeting = true
+                        val opened = ElectronLiveWallpaperService.openWallpaperPicker(context)
+                        if (opened) {
+                            voiceControllerRef?.speakQuickConfirmation(
+                                "Ji $latestHonorific, 3D ghumta hua Electron logo screen open kar diya hai, Set Wallpaper dabaiye."
+                            )
+                        }
+                    }
+
                     is VoiceUiCommand.LiveLookAndAnswer -> {
                         scope.launch {
                             val liveFrame = FrontCameraSnapshotHelper.captureSingleFrame(context, lifecycleOwner)
@@ -285,14 +379,8 @@ fun ElectronStudioApp(
                     }
                 }
             },
-            onSpeechFinishedForAutoListen = {
-                val hasAudio = ContextCompat.checkSelfPermission(
-                    context,
-                    Manifest.permission.RECORD_AUDIO
-                ) == PackageManager.PERMISSION_GRANTED
-                if (hasAudio && latestSection == WorkspaceSection.CHAT) {
-                    voiceControllerRef?.startListening(silentOnNoMatch = true)
-                }
+            onUserBargeIn = {
+                viewModel.cancelActiveResponse()
             }
         ).also { voiceControllerRef = it }
     }
@@ -301,22 +389,23 @@ fun ElectronStudioApp(
     }
     val voiceState by voiceController.state.collectAsStateWithLifecycle()
 
+    // Speaking replies runs its own hardware-AEC barge-in monitor so user can interrupt mid-reply
     val isAgentBusy = streamState is AgentStreamState.Thinking ||
         streamState is AgentStreamState.Streaming ||
         isPreparingGreeting ||
         pendingGreeting != null ||
-        voiceState.isSpeakingGreeting ||
-        voiceState.speakingMessageId != null
+        voiceState.isSpeakingGreeting
 
-    // Keep Electron continuously awake & listening like a human whenever in foreground on Chat
+    // Keep Electron silently awake & listening in foreground OR whenever Background Active mode is ON
     LaunchedEffect(
         isAppInForeground,
+        isBackgroundActive,
         hasAudioPermission,
         activeSection,
         isAgentBusy,
         voiceState.handsFreeEnabled
     ) {
-        val shouldListenContinuously = isAppInForeground &&
+        val shouldListenContinuously = (isAppInForeground || isBackgroundActive) &&
             hasAudioPermission &&
             activeSection == WorkspaceSection.CHAT &&
             voiceState.handsFreeEnabled
@@ -376,7 +465,9 @@ fun ElectronStudioApp(
 
                 Lifecycle.Event.ON_STOP -> {
                     isAppInForeground = false
-                    voiceController.setContinuousListeningMode(active = false, agentBusy = false)
+                    if (!ElectronBackgroundService.isRunning.value) {
+                        voiceController.setContinuousListeningMode(active = false, agentBusy = false)
+                    }
                 }
 
                 else -> Unit
@@ -446,6 +537,7 @@ fun ElectronStudioApp(
             workflowCount = workflows.size,
             autoSpeakEnabled = voiceState.autoSpeakEnabled,
             handsFreeEnabled = voiceState.handsFreeEnabled,
+            backgroundActiveEnabled = isBackgroundActive,
             onSelectSection = { section ->
                 viewModel.selectSection(section)
                 if (closeDrawerOnAction) scope.launch { drawerState.close() }
@@ -460,7 +552,20 @@ fun ElectronStudioApp(
             },
             onDeleteSession = { viewModel.deleteSession(it) },
             onToggleAutoSpeak = { voiceController.toggleAutoSpeak() },
-            onToggleHandsFree = { voiceController.toggleHandsFree() }
+            onToggleHandsFree = { voiceController.toggleHandsFree() },
+            onToggleBackgroundActive = {
+                if (isBackgroundActive) disableBackgroundMode(false) else enableBackgroundMode(false)
+            },
+            onOpenLiveWallpaper = {
+                skipNextReturnGreeting = true
+                if (closeDrawerOnAction) scope.launch { drawerState.close() }
+                val opened = ElectronLiveWallpaperService.openWallpaperPicker(context)
+                if (!opened) {
+                    scope.launch {
+                        snackbarHostState.showSnackbar("Live wallpaper picker not supported on this device.")
+                    }
+                }
+            }
         )
     }
 
@@ -473,6 +578,7 @@ fun ElectronStudioApp(
                 StudioTopChromeBar(
                     title = headerTitle,
                     honorificBadge = if (faceVerified) currentHonorific.uppercase() else null,
+                    isBackgroundActive = isBackgroundActive,
                     showMenuButton = isCompact,
                     isChatSection = activeSection == WorkspaceSection.CHAT,
                     onOpenSidebar = { scope.launch { drawerState.open() } },
@@ -559,37 +665,46 @@ fun ElectronStudioApp(
         }
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val isWideDesktopLayout = maxWidth >= 720.dp
-        if (isWideDesktopLayout) {
-            Row(modifier = Modifier.fillMaxSize()) {
-                Box(
-                    modifier = Modifier
-                        .width(284.dp)
-                        .fillMaxHeight()
-                ) {
-                    sidebarComposable(false)
-                }
-                VerticalDivider(color = StudioHairline, thickness = 1.dp)
-                Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                    workspaceBody(false)
-                }
-            }
-        } else {
-            ModalNavigationDrawer(
-                drawerState = drawerState,
-                drawerContent = {
-                    ModalDrawerSheet(
-                        modifier = Modifier.width(300.dp),
-                        drawerContainerColor = MaterialTheme.colorScheme.surface,
-                        windowInsets = WindowInsets(0, 0, 0, 0)
+    Box(modifier = Modifier.fillMaxSize()) {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val isWideDesktopLayout = maxWidth >= 720.dp
+            if (isWideDesktopLayout) {
+                Row(modifier = Modifier.fillMaxSize()) {
+                    Box(
+                        modifier = Modifier
+                            .width(284.dp)
+                            .fillMaxHeight()
                     ) {
-                        sidebarComposable(true)
+                        sidebarComposable(false)
+                    }
+                    VerticalDivider(color = StudioHairline, thickness = 1.dp)
+                    Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                        workspaceBody(false)
                     }
                 }
-            ) {
-                workspaceBody(true)
+            } else {
+                ModalNavigationDrawer(
+                    drawerState = drawerState,
+                    drawerContent = {
+                        ModalDrawerSheet(
+                            modifier = Modifier.width(300.dp),
+                            drawerContainerColor = MaterialTheme.colorScheme.surface,
+                            windowInsets = WindowInsets(0, 0, 0, 0)
+                        ) {
+                            sidebarComposable(true)
+                        }
+                    }
+                ) {
+                    workspaceBody(true)
+                }
             }
+        }
+
+        if (showLaunchIntro) {
+            ElectronLaunchIntro(
+                onFinished = { showLaunchIntro = false },
+                modifier = Modifier.fillMaxSize()
+            )
         }
     }
 }
@@ -598,6 +713,7 @@ fun ElectronStudioApp(
 private fun StudioTopChromeBar(
     title: String,
     honorificBadge: String?,
+    isBackgroundActive: Boolean,
     showMenuButton: Boolean,
     isChatSection: Boolean,
     onOpenSidebar: () -> Unit,
@@ -638,13 +754,10 @@ private fun StudioTopChromeBar(
                     Spacer(Modifier.width(12.dp))
                 }
 
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(AgentEmerald)
+                SpinningElectron3DLogo(
+                    modifier = Modifier.size(26.dp)
                 )
-                Spacer(Modifier.width(10.dp))
+                Spacer(Modifier.width(8.dp))
                 Text(
                     text = title,
                     style = MaterialTheme.typography.titleMedium,
@@ -652,7 +765,20 @@ private fun StudioTopChromeBar(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                if (!honorificBadge.isNullOrBlank()) {
+                if (isBackgroundActive) {
+                    Spacer(Modifier.width(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = AgentEmerald.copy(alpha = 0.16f)
+                    ) {
+                        Text(
+                            text = "BG LIVE",
+                            style = MonoBadgeStyle,
+                            color = AgentEmerald,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                } else if (!honorificBadge.isNullOrBlank()) {
                     Spacer(Modifier.width(8.dp))
                     Surface(
                         shape = RoundedCornerShape(6.dp),

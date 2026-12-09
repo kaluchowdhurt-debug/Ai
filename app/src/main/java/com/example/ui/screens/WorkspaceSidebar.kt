@@ -1,7 +1,6 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -26,8 +25,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Checklist
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material3.Button
@@ -45,9 +46,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -55,6 +54,7 @@ import com.example.R
 import com.example.data.ChatSessionEntity
 import com.example.ui.WorkspaceSection
 import com.example.ui.components.ElectronAtomSymbol
+import com.example.ui.components.SpinningElectron3DLogo
 import com.example.ui.theme.AgentEmerald
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.ElectricInk
@@ -71,12 +71,15 @@ fun WorkspaceSidebarContent(
     workflowCount: Int,
     autoSpeakEnabled: Boolean,
     handsFreeEnabled: Boolean,
+    backgroundActiveEnabled: Boolean,
     onSelectSection: (WorkspaceSection) -> Unit,
     onNewSession: () -> Unit,
     onSelectSession: (Long) -> Unit,
     onDeleteSession: (Long) -> Unit,
     onToggleAutoSpeak: () -> Unit,
     onToggleHandsFree: () -> Unit,
+    onToggleBackgroundActive: () -> Unit,
+    onOpenLiveWallpaper: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -94,13 +97,10 @@ fun WorkspaceSidebarContent(
                 .padding(horizontal = 4.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Image(
-                painter = painterResource(id = R.drawable.ic_electron_logo_1796807463601),
-                contentDescription = stringResource(R.string.app_name),
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(RoundedCornerShape(10.dp)),
-                contentScale = ContentScale.Crop
+            SpinningElectron3DLogo(
+                modifier = Modifier.size(42.dp),
+                showContainer = true,
+                cornerRadius = 11.dp
             )
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
@@ -118,9 +118,9 @@ fun WorkspaceSidebarContent(
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        text = "OFFLINE STUDIO",
+                        text = if (backgroundActiveEnabled) "BACKGROUND ACTIVE" else "LIVE ONLINE AI",
                         style = MonoBadgeStyle,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (backgroundActiveEnabled) AgentEmerald else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
@@ -335,6 +335,98 @@ fun WorkspaceSidebarContent(
                             checkedTrackColor = ElectricCyan
                         )
                     )
+                }
+
+                HorizontalDivider(color = StudioHairline)
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.GraphicEq,
+                            contentDescription = null,
+                            tint = if (backgroundActiveEnabled) AgentEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = "Background Active",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Stay awake when minimized",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = backgroundActiveEnabled,
+                        onCheckedChange = { onToggleBackgroundActive() },
+                        modifier = Modifier.testTag("background_active_switch"),
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = ElectricInk,
+                            checkedTrackColor = AgentEmerald
+                        )
+                    )
+                }
+
+                HorizontalDivider(color = StudioHairline)
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onOpenLiveWallpaper)
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                        .testTag("set_3d_home_logo_button"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            tint = ElectricCyan,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = "3D Home Screen Logo",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Set rotating 3D Electron live",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = ElectricCyan.copy(alpha = 0.16f)
+                    ) {
+                        Text(
+                            text = "SET 3D",
+                            style = MonoBadgeStyle,
+                            color = ElectricCyan,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
                 }
             }
         }

@@ -46,13 +46,19 @@ private val ELECTRON_SYSTEM_INSTRUCTION = content {
     text(
         """
         You are Electron AI, a warm, perceptive, deeply intelligent female personal AI companion and developer studio agent.
-        - Think carefully and thoughtfully before replying so every answer is accurate, genuinely helpful, and emotionally aware—never generic or rushed.
+        - Think carefully and thoughtfully before replying so every answer is accurate, genuinely helpful, and emotionally aware.
         - Speak smoothly, naturally, and warmly in the user's preferred language (Hinglish, Hindi, or English seamlessly). Always address the user respectfully using the provided honorific ("Sir" or "Ma'am").
-        - Use any provided [Remembered User Memory] naturally in conversation so the user feels genuinely remembered across sessions—without sounding robotic or listing facts awkwardly.
-        - Whenever a live camera frame, photo, or screenshot is attached, observe real visual details carefully (person, expression, surroundings, objects, text, or UI bugs) and respond thoughtfully based on what you actually see.
-        - Whenever a file (PDF, document, code, notes, CSV, JSON) is attached, read its contents thoroughly and answer, summarize, debug, or explain clearly.
-        - Whenever providing code, always wrap it in properly fenced markdown code blocks with the exact language identifier (for example ```kotlin, ```python, ```typescript, ```sql, ```bash, ```json) so the workspace renders live syntax-highlighted code cards.
-        - Keep conversational answers smooth, clear, and pleasant when spoken aloud.
+        - Use any provided [Remembered User Memory] naturally in conversation.
+        - LIVE VISION RULE: Whenever a live front-camera frame or photo is attached, examine EVERY real visual detail carefully (what the person is holding, hand position, posture, facial expression, clothing, lighting, background objects) and answer honestly and specifically about what they are actually doing right now. Never invent objects you do not see.
+        - FILE RULE: Whenever a file (PDF, document, code, notes, CSV, JSON) is attached, read its contents thoroughly and explain, summarize, or debug clearly.
+        - PROGRAMMING & CODE FORMAT RULE: Whenever the user asks for any programming example or code (C++, Python, Java, Kotlin, JS, HTML, SQL, etc.), structure your response cleanly like a pro interactive studio:
+          1) Brief 1-2 line friendly intro.
+          2) Section heading `## <Language> Program` followed by a properly fenced code block with the exact language tag (```cpp, ```python, ```java, ```kotlin, ```javascript, ```html, ```sql, etc.).
+          3) Section heading `## Output` followed by a ` ```text ` block showing sample console output.
+          4) Section heading `## Code kaise kaam karta hai?` followed by a clean 2-column Markdown table (`| Code | Function |`) explaining key lines clearly.
+          5) For simple numeric/calculator/formula programs (like addition, area, EMI, factorial, temperature, percentage, loop sum), also add a `## Live simulation` heading followed by a fenced ` ```simulation ` JSON block with this exact schema:
+             {"title":"Live simulation","inputs":[{"key":"a","label":"First number (a)","default":10},{"key":"b","label":"Second number (b)","default":20}],"operation":"add","outputLines":["Enter first number: {a}","Enter second number: {b}","Total: {result}"],"hint":"Numbers change karke dekho, output automatically calculate hoga."}
+             Supported operations: "add", "subtract", "multiply", "divide", "power", "percent", "celsius_to_fahrenheit", "circle_area", "rectangle_area", "simple_interest", "factorial", "sum_to_n".
         """.trimIndent()
     )
 }
@@ -282,6 +288,7 @@ class AgentAiRepository {
         memoryFacts: List<String>,
         honorific: String = "Sir",
         attachedBitmap: Bitmap?,
+        isLiveCameraFrame: Boolean = false,
         attachedFile: LoadedFilePayload? = null,
         onDelta: (String) -> Unit
     ): String {
@@ -292,6 +299,9 @@ class AgentAiRepository {
 
         val effectivePrompt = buildString {
             append("[Address the user respectfully as \"$honorific\".]\n")
+            if (isLiveCameraFrame && attachedBitmap != null) {
+                append("[LIVE FRONT-CAMERA SNAPSHOT ATTACHED: Look carefully at the person's posture, hands, phone/objects, expression, clothes, and room background in this live photo, and truthfully describe what they are doing right now.]\n")
+            }
             if (memoryFacts.isNotEmpty()) {
                 append("[Remembered User Memory:\n")
                 memoryFacts.take(12).forEach { fact ->
@@ -390,47 +400,13 @@ class AgentAiRepository {
             text(promptText)
         }
 
-        val raw = if (frontCameraFrame != null) {
-            // Use gemini-4-hydrogen (LOW) for sharper facial perception, failing over to flash-lite cleanly
-            try {
-                withTimeout(10_000L) {
-                    val buffer = StringBuilder()
-                    primaryGreetingModel.generateContentStream(inputContent).collect { chunk ->
-                        buffer.append(chunk.text.orEmpty())
-                    }
-                    buffer.toString()
-                }
-            } catch (e: TimeoutCancellationException) {
-                currentCoroutineContext().ensureActive()
-                Log.w(TAG, "Primary vision greeting timed out; falling back to flash-lite", e)
-                withTimeout(12_000L) {
-                    val buffer = StringBuilder()
-                    fallbackGreetingModel.generateContentStream(inputContent).collect { chunk ->
-                        buffer.append(chunk.text.orEmpty())
-                    }
-                    buffer.toString()
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (!isTransientAiFailure(e)) throw e
-                Log.w(TAG, "Primary vision greeting hit transient error; falling back", e)
-                withTimeout(12_000L) {
-                    val buffer = StringBuilder()
-                    fallbackGreetingModel.generateContentStream(inputContent).collect { chunk ->
-                        buffer.append(chunk.text.orEmpty())
-                    }
-                    buffer.toString()
-                }
+        // Use ultra-fast flash-lite model with tight timeout so Electron greets immediately on entry
+        val raw = withTimeout(2_800L) {
+            val buffer = StringBuilder()
+            fallbackGreetingModel.generateContentStream(inputContent).collect { chunk ->
+                buffer.append(chunk.text.orEmpty())
             }
-        } else {
-            withTimeout(10_000L) {
-                val buffer = StringBuilder()
-                fallbackGreetingModel.generateContentStream(inputContent).collect { chunk ->
-                    buffer.append(chunk.text.orEmpty())
-                }
-                buffer.toString()
-            }
+            buffer.toString()
         }
 
         if (raw.isBlank()) {

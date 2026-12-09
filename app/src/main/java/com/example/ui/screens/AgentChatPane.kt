@@ -31,12 +31,15 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -55,8 +58,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -71,42 +76,19 @@ import com.example.ui.CommandDockMode
 import com.example.ui.components.Electron3DCore
 import com.example.ui.components.ElectronCoreMode
 import com.example.ui.components.LiveCodeCard
+import com.example.ui.components.LiveSimulationCard
+import com.example.ui.components.MarkdownTableView
 import com.example.ui.components.MessageSegment
 import com.example.ui.components.formatProseMarkdown
 import com.example.ui.components.parseMessageSegments
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.ElectricInk
+import com.example.ui.theme.InkPrimary
+import com.example.ui.theme.SoftCobaltContainer
 import com.example.ui.theme.StudioCoral
 import com.example.ui.theme.StudioHairline
 import com.example.ui.theme.StudioObsidian
 import java.io.File
-
-private sealed interface EssentialStageItem {
-    val key: String
-
-    data class ProgramBlock(
-        override val key: String,
-        val language: String,
-        val code: String,
-        val isStreamingOpen: Boolean = false
-    ) : EssentialStageItem
-
-    data class AttachedPhotoItem(
-        override val key: String,
-        val imagePath: String
-    ) : EssentialStageItem
-
-    data class AttachedFileBadge(
-        override val key: String,
-        val fileName: String
-    ) : EssentialStageItem
-
-    data class TextChatLine(
-        override val key: String,
-        val isUser: Boolean,
-        val text: String
-    ) : EssentialStageItem
-}
 
 @Composable
 fun AgentChatPane(
@@ -153,116 +135,29 @@ fun AgentChatPane(
     }
 
     val isTextChatMode = commandDockMode == CommandDockMode.TEXT_INPUT
-    val isDockVisible = commandDockMode != CommandDockMode.HIDDEN ||
-        pendingImageUri != null ||
-        pendingFile != null ||
-        activeWorkflow != null
+    // Auto-hide dock after upload: dock ONLY shows when explicitly in TEXT/PHOTO/FILE mode or workflow active
+    val isDockVisible = commandDockMode != CommandDockMode.HIDDEN || activeWorkflow != null
+    val hasQueuedAttachmentWhileDockHidden = !isDockVisible && (pendingImageUri != null || pendingFile != null)
 
-    // Show ONLY essential deliverables on screen (programs/code cards, uploaded photos/files).
-    // Normal spoken questions & conversational answers stay off the background so the 3D Electron Core stays pure!
-    // In explicit Text Chat mode, show clean box-free floating text lines alongside program cards.
-    val stageItems = remember(messages, streamState, isTextChatMode) {
-        buildList<EssentialStageItem> {
-            messages.forEach { msg ->
-                if (msg.role == "user") {
-                    if (!msg.imagePath.isNullOrBlank()) {
-                        add(
-                            EssentialStageItem.AttachedPhotoItem(
-                                key = "photo_${msg.id}",
-                                imagePath = msg.imagePath
-                            )
-                        )
-                    }
-                    val fileTagMatch = Regex("^\\[File: ([^\\]]+)\\]").find(msg.content)
-                    if (fileTagMatch != null) {
-                        add(
-                            EssentialStageItem.AttachedFileBadge(
-                                key = "file_${msg.id}",
-                                fileName = fileTagMatch.groupValues[1]
-                            )
-                        )
-                    }
-                    if (isTextChatMode) {
-                        val cleanUserText = msg.content
-                            .replace(Regex("^\\[File: [^\\]]+\\]\\s*"), "")
-                            .trim()
-                        if (cleanUserText.isNotEmpty()) {
-                            add(
-                                EssentialStageItem.TextChatLine(
-                                    key = "u_txt_${msg.id}",
-                                    isUser = true,
-                                    text = cleanUserText
-                                )
-                            )
-                        }
-                    }
-                } else {
-                    val segments = parseMessageSegments(msg.content)
-                    segments.forEachIndexed { idx, segment ->
-                        when (segment) {
-                            is MessageSegment.CodeBlock -> {
-                                add(
-                                    EssentialStageItem.ProgramBlock(
-                                        key = "code_${msg.id}_$idx",
-                                        language = segment.language,
-                                        code = segment.code,
-                                        isStreamingOpen = segment.isStreamingOpen
-                                    )
-                                )
-                            }
-
-                            is MessageSegment.Prose -> {
-                                if (isTextChatMode && segment.text.isNotBlank()) {
-                                    add(
-                                        EssentialStageItem.TextChatLine(
-                                            key = "a_txt_${msg.id}_$idx",
-                                            isUser = false,
-                                            text = segment.text
-                                        )
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (streamState is AgentStreamState.Streaming) {
-                val streamingSegments = parseMessageSegments(streamState.partialText)
-                streamingSegments.forEachIndexed { idx, segment ->
-                    when (segment) {
-                        is MessageSegment.CodeBlock -> {
-                            add(
-                                EssentialStageItem.ProgramBlock(
-                                    key = "stream_code_$idx",
-                                    language = segment.language,
-                                    code = segment.code,
-                                    isStreamingOpen = true
-                                )
-                            )
-                        }
-
-                        is MessageSegment.Prose -> {
-                            if (isTextChatMode && segment.text.isNotBlank()) {
-                                add(
-                                    EssentialStageItem.TextChatLine(
-                                        key = "stream_txt_$idx",
-                                        isUser = false,
-                                        text = segment.text
-                                    )
-                                )
-                            }
-                        }
-                    }
-                }
+    val visibleMessages = remember(messages, isTextChatMode) {
+        messages.filter { msg ->
+            if (msg.role != "user") {
+                true // Always show Electron's replies cleanly without bulky outer boxes
+            } else {
+                isTextChatMode ||
+                    !msg.imagePath.isNullOrBlank() ||
+                    msg.content.startsWith("[File: ")
             }
         }
     }
 
-    val hasOverlayContent = stageItems.isNotEmpty() || streamState is AgentStreamState.Error
+    val hasConversationContent = visibleMessages.isNotEmpty() ||
+        streamState is AgentStreamState.Streaming ||
+        streamState is AgentStreamState.Error
 
-    LaunchedEffect(stageItems.size, streamState) {
-        val total = stageItems.size + (if (streamState is AgentStreamState.Error) 1 else 0)
+    LaunchedEffect(visibleMessages.size, streamState) {
+        val total = visibleMessages.size +
+            (if (streamState is AgentStreamState.Streaming || streamState is AgentStreamState.Error) 1 else 0)
         if (total > 0) {
             listState.animateScrollToItem(total - 1)
         }
@@ -281,116 +176,155 @@ fun AgentChatPane(
                 .fillMaxWidth(),
             contentAlignment = Alignment.Center
         ) {
-            // Pure, always-alive 3D Electron Core centerpiece — never obscured by normal chat boxes
+            // Always-alive 3D Electron Core centerpiece — tap anytime to interrupt & talk
             Electron3DCore(
                 mode = coreMode,
                 audioLevel = voiceState.audioLevel,
-                ambientAlpha = if (hasOverlayContent) 0.42f else 1f,
+                ambientAlpha = if (hasConversationContent) 0.24f else 1f,
                 interactive = true,
                 onTapCore = onTapCore,
                 modifier = Modifier
-                    .fillMaxWidth(if (hasOverlayContent) 0.72f else 0.88f)
-                    .widthIn(max = if (hasOverlayContent) 280.dp else 340.dp)
+                    .fillMaxWidth(if (hasConversationContent) 0.70f else 0.88f)
+                    .widthIn(max = if (hasConversationContent) 270.dp else 340.dp)
                     .aspectRatio(1f)
                     .align(Alignment.Center)
             )
 
-            if (hasOverlayContent) {
+            if (hasConversationContent) {
                 LazyColumn(
                     state = listState,
                     modifier = Modifier
                         .widthIn(max = 780.dp)
                         .fillMaxSize()
                         .align(Alignment.TopCenter),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                    contentPadding = PaddingValues(
+                        start = 18.dp,
+                        end = 18.dp,
+                        top = 14.dp,
+                        bottom = if (hasQueuedAttachmentWhileDockHidden) 74.dp else 20.dp
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(18.dp)
                 ) {
-                    items(stageItems, key = { it.key }) { item ->
-                        when (item) {
-                            is EssentialStageItem.ProgramBlock -> {
-                                LiveCodeCard(
-                                    language = item.language,
-                                    code = item.code,
-                                    isStreamingOpen = item.isStreamingOpen,
-                                    onCopied = { onCopiedToast("Program copied") }
-                                )
-                            }
-
-                            is EssentialStageItem.AttachedPhotoItem -> {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End
-                                ) {
-                                    AsyncImage(
-                                        model = File(item.imagePath),
-                                        contentDescription = "Attached photo",
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .size(140.dp)
-                                            .clip(RoundedCornerShape(14.dp))
-                                    )
-                                }
-                            }
-
-                            is EssentialStageItem.AttachedFileBadge -> {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End
-                                ) {
-                                    Surface(
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
-                                        border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.45f))
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Description,
-                                                contentDescription = null,
-                                                tint = ElectricCyan,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                            Spacer(Modifier.width(7.dp))
-                                            Text(
-                                                text = item.fileName,
-                                                style = MaterialTheme.typography.labelLarge,
-                                                color = MaterialTheme.colorScheme.onSurface,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            is EssentialStageItem.TextChatLine -> {
-                                BoxlessFloatingTextLine(
-                                    isUser = item.isUser,
-                                    text = item.text
-                                )
-                            }
+                    items(visibleMessages, key = { it.id }) { msg ->
+                        if (msg.role == "user") {
+                            SleekUserPill(
+                                message = msg,
+                                showTextPill = isTextChatMode
+                            )
+                        } else {
+                            BorderlessAgentReply(
+                                message = msg,
+                                isSpeaking = voiceState.speakingMessageId == msg.id,
+                                onSpeak = { onSpeakMessage(msg.id, msg.content) },
+                                onCopied = onCopiedToast
+                            )
                         }
                     }
 
-                    if (streamState is AgentStreamState.Error) {
-                        item(key = "error_banner") {
-                            AgentErrorBanner(
-                                message = streamState.message,
-                                canRetry = !streamState.retryPrompt.isNullOrBlank(),
-                                isMissingFirebaseConfig = streamState.isMissingFirebaseConfig,
-                                onImportFirebaseConfig = onImportFirebaseConfig,
-                                onRetry = onRetry,
-                                onDismiss = onDismissError
+                    when (streamState) {
+                        is AgentStreamState.Streaming -> {
+                            item(key = "streaming_reply") {
+                                BorderlessStreamingReply(
+                                    partialText = streamState.partialText,
+                                    onCopied = onCopiedToast
+                                )
+                            }
+                        }
+
+                        is AgentStreamState.Error -> {
+                            item(key = "error_banner") {
+                                AgentErrorBanner(
+                                    message = streamState.message,
+                                    canRetry = !streamState.retryPrompt.isNullOrBlank(),
+                                    isMissingFirebaseConfig = streamState.isMissingFirebaseConfig,
+                                    onImportFirebaseConfig = onImportFirebaseConfig,
+                                    onRetry = onRetry,
+                                    onDismiss = onDismissError
+                                )
+                            }
+                        }
+
+                        else -> Unit
+                    }
+                }
+            }
+
+            // Compact floating ready-pill after photo/file upload auto-hides the dock
+            if (hasQueuedAttachmentWhileDockHidden) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
+                    border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.5f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (pendingImageUri != null) {
+                            AsyncImage(
+                                model = pendingImageUri,
+                                contentDescription = "Ready photo",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(RoundedCornerShape(7.dp))
                             )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Photo ready — boliye kya jaanna hai",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = InkPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            IconButton(
+                                onClick = onClearImage,
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Remove photo",
+                                    tint = ElectricCyan,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        } else if (pendingFile != null) {
+                            Icon(
+                                imageVector = Icons.Rounded.Description,
+                                contentDescription = null,
+                                tint = ElectricCyan,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "${pendingFile.displayName} — boliye kya karna hai",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = InkPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 220.dp)
+                            )
+                            IconButton(
+                                onClick = onClearFile,
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Remove file",
+                                    tint = ElectricCyan,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Voice-summoned command dock — completely hidden unless the user commands text, photo, or file upload
+        // Voice-summoned composer dock — hidden automatically after upload or send
         AnimatedVisibility(visible = isDockVisible) {
             val resolvedMode = when {
                 commandDockMode != CommandDockMode.HIDDEN -> commandDockMode
@@ -431,33 +365,200 @@ fun AgentChatPane(
 }
 
 @Composable
-private fun BoxlessFloatingTextLine(
-    isUser: Boolean,
-    text: String
+private fun SleekUserPill(
+    message: ChatMessageEntity,
+    showTextPill: Boolean
 ) {
+    val fileMatch = Regex("^\\[File: ([^\\]]+)\\]").find(message.content)
+    val cleanText = message.content.replace(Regex("^\\[File: [^\\]]+\\]\\s*"), "").trim()
+
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 4.dp, vertical = 2.dp),
-        horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.End
     ) {
-        val styled = remember(text, isUser) {
-            if (isUser) null else formatProseMarkdown(text)
+        Column(horizontalAlignment = Alignment.End) {
+            if (!message.imagePath.isNullOrBlank()) {
+                AsyncImage(
+                    model = File(message.imagePath),
+                    contentDescription = "Uploaded photo",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(144.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                )
+                Spacer(Modifier.height(6.dp))
+            }
+            if (fileMatch != null) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = SoftCobaltContainer.copy(alpha = 0.85f),
+                    border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.4f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Description,
+                            contentDescription = null,
+                            tint = ElectricCyan,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(7.dp))
+                        Text(
+                            text = fileMatch.groupValues[1],
+                            style = MaterialTheme.typography.labelLarge,
+                            color = InkPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+            }
+            if (showTextPill && cleanText.isNotEmpty()) {
+                Surface(
+                    modifier = Modifier.widthIn(max = 300.dp),
+                    shape = RoundedCornerShape(20.dp),
+                    color = SoftCobaltContainer.copy(alpha = 0.92f)
+                ) {
+                    Text(
+                        text = cleanText,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = InkPrimary,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp)
+                    )
+                }
+            }
         }
-        if (styled != null) {
-            Text(
-                text = styled,
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.widthIn(max = 640.dp)
-            )
-        } else {
-            Text(
-                text = text,
-                style = MaterialTheme.typography.bodyLarge,
-                color = ElectricCyan,
-                modifier = Modifier.widthIn(max = 520.dp)
-            )
+    }
+}
+
+/**
+ * Pure ChatGPT-style borderless response layout: NO outer dark card/box around replies.
+ * Renders crisp borderless typography, bold headings, language-colored program cards,
+ * structured Markdown tables, and interactive Live Simulation widgets cleanly on obsidian.
+ */
+@Composable
+private fun BorderlessAgentReply(
+    message: ChatMessageEntity,
+    isSpeaking: Boolean,
+    onSpeak: () -> Unit,
+    onCopied: (String) -> Unit
+) {
+    val clipboard = LocalClipboardManager.current
+    val segments = remember(message.content) { parseMessageSegments(message.content) }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        segments.forEachIndexed { idx, segment ->
+            when (segment) {
+                is MessageSegment.Prose -> {
+                    val styled = remember(segment.text) { formatProseMarkdown(segment.text) }
+                    Text(
+                        text = styled,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = InkPrimary
+                    )
+                }
+
+                is MessageSegment.CodeBlock -> {
+                    LiveCodeCard(
+                        language = segment.language,
+                        code = segment.code,
+                        isStreamingOpen = segment.isStreamingOpen,
+                        onCopied = { onCopied("Code copied") }
+                    )
+                }
+
+                is MessageSegment.TableBlock -> {
+                    MarkdownTableView(
+                        headers = segment.headers,
+                        rows = segment.rows
+                    )
+                }
+
+                is MessageSegment.SimulationBlock -> {
+                    LiveSimulationCard(spec = segment.spec)
+                }
+            }
+            if (idx < segments.lastIndex) {
+                Spacer(Modifier.height(12.dp))
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+        // Minimal ChatGPT-style icon-only utility row (no heavy card border)
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(
+                onClick = {
+                    clipboard.setText(AnnotatedString(message.content))
+                    onCopied("Response copied")
+                },
+                modifier = Modifier.size(38.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.ContentCopy,
+                    contentDescription = "Copy response",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(17.dp)
+                )
+            }
+            IconButton(
+                onClick = onSpeak,
+                modifier = Modifier.size(38.dp)
+            ) {
+                Icon(
+                    imageVector = if (isSpeaking) Icons.Rounded.GraphicEq else Icons.Rounded.VolumeUp,
+                    contentDescription = if (isSpeaking) "Stop speaking" else "Speak response",
+                    tint = if (isSpeaking) ElectricCyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BorderlessStreamingReply(
+    partialText: String,
+    onCopied: (String) -> Unit
+) {
+    val segments = remember(partialText) { parseMessageSegments(partialText) }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        segments.forEachIndexed { idx, segment ->
+            when (segment) {
+                is MessageSegment.Prose -> {
+                    Text(
+                        text = formatProseMarkdown(segment.text),
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = InkPrimary
+                    )
+                }
+
+                is MessageSegment.CodeBlock -> {
+                    LiveCodeCard(
+                        language = segment.language,
+                        code = segment.code,
+                        isStreamingOpen = segment.isStreamingOpen,
+                        onCopied = { onCopied("Code copied") }
+                    )
+                }
+
+                is MessageSegment.TableBlock -> {
+                    MarkdownTableView(
+                        headers = segment.headers,
+                        rows = segment.rows
+                    )
+                }
+
+                is MessageSegment.SimulationBlock -> {
+                    LiveSimulationCard(spec = segment.spec)
+                }
+            }
+            if (idx < segments.lastIndex) Spacer(Modifier.height(12.dp))
         }
     }
 }
@@ -684,7 +785,7 @@ private fun CommandComposerDock(
                                 text = when {
                                     pendingFile != null -> "Boliye ya is file ke baare mein likhiye…"
                                     pendingImageUri != null -> "Boliye ya is photo ke baare mein likhiye…"
-                                    else -> stringResource(R.string.composer_placeholder)
+                                    else -> "Ask Electron AI…"
                                 },
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -694,7 +795,7 @@ private fun CommandComposerDock(
                             color = MaterialTheme.colorScheme.onSurface
                         ),
                         maxLines = 4,
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(18.dp),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
                             unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
@@ -823,10 +924,10 @@ private fun CommandComposerDock(
                     Surface(
                         modifier = Modifier
                             .size(48.dp)
-                            .clip(RoundedCornerShape(13.dp))
+                            .clip(CircleShape)
                             .clickable(enabled = canSend, onClick = onSend)
                             .testTag("send_prompt_button"),
-                        shape = RoundedCornerShape(13.dp),
+                        shape = CircleShape,
                         color = if (canSend) ElectricCyan else MaterialTheme.colorScheme.surfaceContainerHigh
                     ) {
                         Box(contentAlignment = Alignment.Center) {

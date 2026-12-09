@@ -25,4 +25,6 @@
     <string name="permission_audio_denied">Microphone access is needed for voice commands.</string>
     <string name="permission_camera_denied">Camera access is needed to capture photos for visual analysis.</string>
     <string name="voice_unavailable">Speech recognition is unavailable on this device.</string>
+    <string name="live_wallpaper_label">Electron 3D Live</string>
+    <string name="live_wallpaper_description">Rotating 3D holographic Electron AI atom logo for your mobile home screen.</string>
 </resources>

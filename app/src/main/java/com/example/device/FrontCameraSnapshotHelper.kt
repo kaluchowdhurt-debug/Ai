@@ -26,15 +26,14 @@ import kotlin.coroutines.resume
 import kotlin.math.max
 
 private const val TAG = "FrontCameraSnapshot"
-private const val WARMUP_FRAMES_MIN = 4
-private const val MAX_WARMUP_FRAMES = 8
+private const val WARMUP_FRAMES_MIN = 2
+private const val MAX_WARMUP_FRAMES = 6
 
 object FrontCameraSnapshotHelper {
 
     /**
-     * Captures a single well-exposed ephemeral in-memory frame from the front camera
-     * after allowing CameraX auto-exposure to stabilize for a few frames, then immediately
-     * unbinds CameraX so the sensor closes right away. Never writes images to storage.
+     * Captures a single crisp, well-exposed ephemeral in-memory frame from the front camera
+     * quickly so greetings start fast and live vision sees hands, posture, and surroundings clearly.
      */
     suspend fun captureSingleFrame(
         context: Context,
@@ -46,7 +45,7 @@ object FrontCameraSnapshotHelper {
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasPerm) return null
 
-        return withTimeoutOrNull(3800L) {
+        return withTimeoutOrNull(2000L) {
             withContext(Dispatchers.Main) {
                 captureInternal(context.applicationContext, lifecycleOwner)
             }
@@ -92,7 +91,7 @@ object FrontCameraSnapshotHelper {
                 val resolutionSelector = ResolutionSelector.Builder()
                     .setResolutionStrategy(
                         ResolutionStrategy(
-                            Size(480, 360),
+                            Size(720, 540),
                             ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
                         )
                     )
@@ -118,7 +117,7 @@ object FrontCameraSnapshotHelper {
                     val candidateBitmap = try {
                         val raw = imageProxy.toBitmap()
                         val rotation = imageProxy.imageInfo.rotationDegrees.toFloat()
-                        scaleAndRotate(raw, rotation, maxDim = 448)
+                        scaleAndRotate(raw, rotation, maxDim = 720)
                     } catch (e: Exception) {
                         Log.w(TAG, "Failed to decode front camera frame", e)
                         null

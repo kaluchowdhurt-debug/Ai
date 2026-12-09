@@ -22,6 +22,7 @@ import com.google.firebase.FirebaseApp
 import java.util.Calendar
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -144,6 +145,8 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
 
     private val _isPreparingGreeting = MutableStateFlow(false)
     val isPreparingGreeting: StateFlow<Boolean> = _isPreparingGreeting.asStateFlow()
+
+    private var activeChatJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -321,11 +324,19 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
         _composerText.value = if (current.isEmpty()) transcript else "$current $transcript"
     }
 
+    fun cancelActiveResponse() {
+        activeChatJob?.cancel()
+        activeChatJob = null
+        if (_streamState.value is AgentStreamState.Thinking || _streamState.value is AgentStreamState.Streaming) {
+            _streamState.value = AgentStreamState.Idle
+        }
+    }
+
     fun submitVoiceQuery(transcript: String) {
         val spoken = transcript.trim()
         if (spoken.isEmpty()) return
         if (_streamState.value is AgentStreamState.Thinking || _streamState.value is AgentStreamState.Streaming) {
-            return
+            cancelActiveResponse()
         }
         if (_streamState.value is AgentStreamState.Error) {
             _streamState.value = AgentStreamState.Idle
@@ -342,8 +353,7 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
             return
         }
         if (_streamState.value is AgentStreamState.Thinking || _streamState.value is AgentStreamState.Streaming) {
-            liveFrame?.recycle()
-            return
+            cancelActiveResponse()
         }
         if (_streamState.value is AgentStreamState.Error) {
             _streamState.value = AgentStreamState.Idle
@@ -355,8 +365,9 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
 
     fun attachImage(uri: Uri?) {
         _pendingImageUri.value = uri
+        // Automatically hide the upload dock as soon as the photo is attached (floating pill stays ready)
         if (uri != null) {
-            _commandDockMode.value = CommandDockMode.PHOTO_UPLOAD
+            _commandDockMode.value = CommandDockMode.HIDDEN
         } else if (_commandDockMode.value == CommandDockMode.PHOTO_UPLOAD &&
             _composerText.value.isBlank() &&
             _pendingFile.value == null
@@ -380,7 +391,8 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
             val attachment = workspaceRepository.inspectFileUri(uri)
             if (attachment != null) {
                 _pendingFile.value = attachment
-                _commandDockMode.value = CommandDockMode.FILE_UPLOAD
+                // Automatically hide the upload dock once the file is attached
+                _commandDockMode.value = CommandDockMode.HIDDEN
                 onAttached?.invoke(attachment.displayName)
             } else {
                 _events.tryEmit(WorkspaceEvent.Toast("Could not read selected file"))
@@ -467,7 +479,8 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
         _pendingFile.value = null
         _commandDockMode.value = CommandDockMode.HIDDEN
 
-        viewModelScope.launch {
+        activeChatJob?.cancel()
+        activeChatJob = viewModelScope.launch {
             _streamState.value = AgentStreamState.Thinking
             try {
                 if (!ensureFirebaseInitialized()) {
@@ -536,6 +549,7 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
                     honorific = _currentHonorific.value,
                     attachedBitmap = bitmap,
                     attachedFile = loadedFile,
+                    isLiveCameraFrame = ephemeralLiveFrame != null,
                     onDelta = { partial ->
                         _streamState.value = AgentStreamState.Streaming(partial)
                     }
@@ -588,6 +602,7 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
                 )
             } finally {
                 ephemeralLiveFrame?.recycle()
+                activeChatJob = null
             }
         }
     }

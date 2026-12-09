@@ -10,6 +10,7 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -46,17 +47,19 @@ data class VoiceUiState(
 )
 
 /**
- * Two-stage production voice engine for Electron AI:
- * 1) Active Speech Capture (SpeechRecognizer) — runs ONCE right after Electron finishes speaking
- *    (or when the user starts talking / taps the 3D core), so the mic-on sound NEVER loops.
- * 2) 100% Silent AudioRecord Voice Activity Detection (VAD) Standby — waits silently with ZERO
- *    system beeps while calibrating ambient room noise, waking SpeechRecognizer the instant real
- *    human speech begins.
+ * Full-duplex silent voice engine for Electron AI:
+ * 1) 100% Silent AudioRecord Voice Activity Detection (VAD) Standby — stays armed at all times
+ *    with ZERO repeated mic beeps, waking SpeechRecognizer in ~40ms the instant the user speaks.
+ * 2) Full-Duplex Barge-In (AEC) — while Electron is speaking a reply, monitors with hardware
+ *    AcousticEchoCanceler so if the user speaks mid-reply, Electron immediately stops the old
+ *    answer and listens to the user's new question/command.
+ * 3) Smooth natural female Hinglish TTS with sentence breath pauses.
  */
 class VoiceController(
     context: Context,
     private val onFinalTranscript: (String) -> Unit,
-    private val onSpeechFinishedForAutoListen: () -> Unit = {}
+    private val onSpeechFinishedForAutoListen: () -> Unit = {},
+    private val onUserBargeIn: () -> Unit = {}
 ) {
     private val appContext = context.applicationContext
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -74,9 +77,11 @@ class VoiceController(
     private var mutedSystemStream = false
     private var mutedMusicStreamForBeep = false
 
-    // Silent AudioRecord VAD standby thread state
+    // Silent AudioRecord VAD & Barge-In threads
     private val vadRunning = AtomicBoolean(false)
     private var vadThread: Thread? = null
+    private val bargeInRunning = AtomicBoolean(false)
+    private var bargeInThread: Thread? = null
     private var lastSilentTimeoutAtMs = 0L
 
     @Volatile
@@ -155,7 +160,7 @@ class VoiceController(
             restoreAllMutedStreamsImmediately()
         }
         unmuteBeepRunnable = restore
-        mainHandler.postDelayed(restore, 420L)
+        mainHandler.postDelayed(restore, 380L)
     }
 
     private fun restoreAllMutedStreamsImmediately() {
@@ -183,13 +188,17 @@ class VoiceController(
     fun setContinuousListeningMode(active: Boolean, agentBusy: Boolean) {
         continuousListeningActive = active
         isAgentBusy = agentBusy
-        if (!active || agentBusy) {
+        if (!active) {
             cancelScheduledAction()
             stopSilentVadStandby()
-            if (!active) {
-                stopListening()
-                restoreAllMutedStreamsImmediately()
-            }
+            stopBargeInMonitor()
+            stopListening()
+            restoreAllMutedStreamsImmediately()
+            return
+        }
+        if (agentBusy) {
+            cancelScheduledAction()
+            stopSilentVadStandby()
             return
         }
 
@@ -200,8 +209,8 @@ class VoiceController(
             st.speakingMessageId == null &&
             pendingGreetingText == null
         ) {
-            // Instant 100% silent VAD standby on idle resume so mic feels permanently ON with zero beeps
-            scheduleSilentVadStandby(delayMs = 120L)
+            // Stay armed in 100% silent VAD standby — ZERO mic beeps!
+            scheduleSilentVadStandby(delayMs = 80L)
         }
     }
 
@@ -211,36 +220,10 @@ class VoiceController(
     }
 
     /**
-     * Schedules an immediate SpeechRecognizer turn right after Electron finishes speaking
-     * so the mic opens right away with minimal delay.
-     */
-    private fun scheduleSinglePostSpeechListen(delayMs: Long = 160L) {
-        cancelScheduledAction()
-        stopSilentVadStandby()
-        if (!continuousListeningActive || isAgentBusy || !_state.value.handsFreeEnabled) return
-        val runnable = Runnable {
-            scheduledActionRunnable = null
-            val st = _state.value
-            if (continuousListeningActive &&
-                !isAgentBusy &&
-                st.handsFreeEnabled &&
-                !st.isListening &&
-                !st.isSpeakingGreeting &&
-                st.speakingMessageId == null &&
-                pendingGreetingText == null
-            ) {
-                onSpeechFinishedForAutoListen()
-            }
-        }
-        scheduledActionRunnable = runnable
-        mainHandler.postDelayed(runnable, delayMs)
-    }
-
-    /**
      * Enters 100% SILENT AudioRecord Voice Activity Detection standby.
-     * Never plays any Android mic chime — stays silently armed at all times and wakes in ~40ms when you speak.
+     * Zero Android mic chime ever — stays permanently ready and wakes in ~40ms when you speak.
      */
-    private fun scheduleSilentVadStandby(delayMs: Long = 100L) {
+    private fun scheduleSilentVadStandby(delayMs: Long = 80L) {
         cancelScheduledAction()
         if (!continuousListeningActive || isAgentBusy || !_state.value.handsFreeEnabled) return
         val runnable = Runnable {
@@ -270,6 +253,7 @@ class VoiceController(
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasAudio) return
 
+        stopBargeInMonitor()
         vadRunning.set(true)
         _state.value = _state.value.copy(isSilentStandby = true, audioLevel = 0f)
 
@@ -286,7 +270,7 @@ class VoiceController(
                 return@Thread
             }
 
-            val chunkSize = (sampleRate / 50).coerceAtLeast(320) // Fast ~20ms analysis window
+            val chunkSize = (sampleRate / 50).coerceAtLeast(320) // Fast 20ms frames
             val bufferSize = maxOf(minBuf * 2, chunkSize * 4)
 
             val recorder = try {
@@ -312,7 +296,7 @@ class VoiceController(
             }
 
             val pcm = ShortArray(chunkSize)
-            var noiseFloor = 220.0
+            var noiseFloor = 200.0
             var calibratedFrames = 0
             var speechStreak = 0
             var speechDetected = false
@@ -339,22 +323,20 @@ class VoiceController(
                     }
                     val rms = sqrt(sumSq / read)
 
-                    // Ultra-fast 60ms ambient noise calibration
                     if (calibratedFrames < 3) {
                         noiseFloor = if (calibratedFrames == 0) rms else (noiseFloor * 0.65 + rms * 0.35)
                         calibratedFrames++
                         continue
                     }
 
-                    // Smooth orb reactivity even during silent standby
-                    val subtleLevel = ((rms - noiseFloor) / 1800.0).toFloat().coerceIn(0f, 0.42f)
+                    val subtleLevel = ((rms - noiseFloor) / 1600.0).toFloat().coerceIn(0f, 0.45f)
                     if (subtleLevel > 0.02f || _state.value.audioLevel > 0.02f) {
                         _state.value = _state.value.copy(audioLevel = subtleLevel)
                     }
 
-                    val threshold = maxOf(320.0, noiseFloor * 1.95).coerceAtMost(2400.0)
+                    val threshold = maxOf(280.0, noiseFloor * 1.9).coerceAtMost(2200.0)
                     val sinceTimeout = System.currentTimeMillis() - lastSilentTimeoutAtMs
-                    if (rms > threshold && sinceTimeout > 200L) {
+                    if (rms > threshold && sinceTimeout > 180L) {
                         speechStreak++
                         if (speechStreak >= 2) {
                             speechDetected = true
@@ -362,7 +344,7 @@ class VoiceController(
                         }
                     } else {
                         speechStreak = (speechStreak - 1).coerceAtLeast(0)
-                        noiseFloor = (noiseFloor * 0.95 + rms * 0.05).coerceIn(120.0, 1400.0)
+                        noiseFloor = (noiseFloor * 0.95 + rms * 0.05).coerceIn(110.0, 1400.0)
                     }
                 }
             } catch (_: Exception) {
@@ -406,8 +388,159 @@ class VoiceController(
     }
 
     /**
-     * Lets the user tap the 3D Electron Core orb anytime to start listening immediately
-     * (or interrupt Electron mid-speech and speak right away).
+     * Full-duplex Barge-In Monitor running ONLY while Electron is speaking a reply.
+     * Uses VOICE_COMMUNICATION + hardware AcousticEchoCanceler so if the user talks over Electron,
+     * Electron stops the current reply immediately and listens to the user's new input.
+     */
+    @SuppressLint("MissingPermission")
+    private fun startBargeInMonitor() {
+        if (bargeInRunning.get()) return
+        if (!_state.value.handsFreeEnabled || !continuousListeningActive) return
+        val hasAudio = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasAudio) return
+
+        bargeInRunning.set(true)
+        val worker = Thread({
+            // Brief guard so TTS start audio does not falsely trigger barge-in
+            try {
+                Thread.sleep(600L)
+            } catch (_: InterruptedException) {
+                bargeInRunning.set(false)
+                return@Thread
+            }
+
+            if (!bargeInRunning.get() || _state.value.speakingMessageId == null) {
+                bargeInRunning.set(false)
+                return@Thread
+            }
+
+            val sampleRate = 16000
+            val minBuf = AudioRecord.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            if (minBuf <= 0) {
+                bargeInRunning.set(false)
+                return@Thread
+            }
+
+            val chunkSize = (sampleRate / 50).coerceAtLeast(320) // 20ms
+            val bufferSize = maxOf(minBuf * 2, chunkSize * 4)
+
+            val recorder = try {
+                AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferSize
+                )
+            } catch (_: Exception) {
+                null
+            }
+
+            if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
+                try {
+                    recorder?.release()
+                } catch (_: Exception) {
+                }
+                bargeInRunning.set(false)
+                return@Thread
+            }
+
+            var aec: AcousticEchoCanceler? = null
+            if (AcousticEchoCanceler.isAvailable()) {
+                try {
+                    aec = AcousticEchoCanceler.create(recorder.audioSessionId)?.apply {
+                        enabled = true
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            val pcm = ShortArray(chunkSize)
+            var ttsEchoBaseline = 1100.0
+            var baselineFrames = 0
+            var interruptStreak = 0
+            var interruptedByUser = false
+
+            try {
+                recorder.startRecording()
+                while (bargeInRunning.get() && _state.value.speakingMessageId != null) {
+                    val read = recorder.read(pcm, 0, pcm.size)
+                    if (read <= 0) {
+                        Thread.sleep(20L)
+                        continue
+                    }
+
+                    var sumSq = 0.0
+                    for (i in 0 until read) {
+                        val s = pcm[i].toDouble()
+                        sumSq += s * s
+                    }
+                    val rms = sqrt(sumSq / read)
+
+                    // Measure ~300ms of Electron's own TTS speaker bleed so we only interrupt for a real human voice
+                    if (baselineFrames < 15) {
+                        ttsEchoBaseline = if (baselineFrames == 0) rms else maxOf(ttsEchoBaseline * 0.8 + rms * 0.2, rms * 0.75)
+                        baselineFrames++
+                        continue
+                    }
+
+                    val bargeThreshold = maxOf(1450.0, ttsEchoBaseline * 2.15).coerceAtMost(5800.0)
+                    if (rms > bargeThreshold) {
+                        interruptStreak++
+                        if (interruptStreak >= 6) {
+                            interruptedByUser = true
+                            break
+                        }
+                    } else {
+                        interruptStreak = (interruptStreak - 1).coerceAtLeast(0)
+                        ttsEchoBaseline = (ttsEchoBaseline * 0.94 + rms * 0.06).coerceIn(300.0, 3200.0)
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                try {
+                    aec?.release()
+                } catch (_: Exception) {
+                }
+                try {
+                    if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                        recorder.stop()
+                    }
+                } catch (_: Exception) {
+                }
+                try {
+                    recorder.release()
+                } catch (_: Exception) {
+                }
+                bargeInRunning.set(false)
+                if (interruptedByUser) {
+                    mainHandler.post {
+                        stopSpeakingInternal(manual = false)
+                        onUserBargeIn()
+                        startListening(silentOnNoMatch = true)
+                    }
+                }
+            }
+        }, "ElectronBargeInVad")
+        worker.isDaemon = true
+        bargeInThread = worker
+        worker.start()
+    }
+
+    private fun stopBargeInMonitor() {
+        bargeInRunning.set(false)
+        bargeInThread = null
+    }
+
+    /**
+     * Tapping the 3D Electron Core orb immediately interrupts any current speech/reply and listens.
      */
     fun triggerManualListen() {
         val hasAudio = ContextCompat.checkSelfPermission(
@@ -415,15 +548,26 @@ class VoiceController(
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasAudio) return
-        if (isAgentBusy && !_state.value.isSpeakingGreeting && _state.value.speakingMessageId == null) {
-            return
-        }
+
         cancelScheduledAction()
         stopSilentVadStandby()
+        stopBargeInMonitor()
+
+        if (_state.value.isSpeakingGreeting || _state.value.speakingMessageId != null) {
+            stopSpeakingInternal(manual = false)
+            onUserBargeIn()
+            startListening(silentOnNoMatch = false)
+            return
+        }
+        if (isAgentBusy) {
+            onUserBargeIn()
+            startListening(silentOnNoMatch = false)
+            return
+        }
         if (_state.value.isListening) {
             stopListening()
-            if (continuousListeningActive && !isAgentBusy && _state.value.handsFreeEnabled) {
-                scheduleSilentVadStandby(delayMs = 500L)
+            if (continuousListeningActive && _state.value.handsFreeEnabled) {
+                scheduleSilentVadStandby(delayMs = 150L)
             }
             return
         }
@@ -498,10 +642,11 @@ class VoiceController(
                 .build()
         )
         engine.setPitch(1.06f)
-        engine.setSpeechRate(0.90f)
+        engine.setSpeechRate(0.92f)
     }
 
     private fun clearSpeakingState(utteranceId: String?, triggerAutoListen: Boolean) {
+        stopBargeInMonitor()
         val wasGreeting = utteranceId?.startsWith(GREETING_PREFIX) == true
         if (wasGreeting) {
             greetingDoneRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -511,8 +656,8 @@ class VoiceController(
         }
 
         if (triggerAutoListen && !manualStopRequested && _state.value.handsFreeEnabled) {
-            // Instant mic hand-off right after speech completes
-            scheduleSinglePostSpeechListen(delayMs = 150L)
+            // Drop straight into 100% SILENT ultra-fast VAD standby -> ZERO mic beep after replies!
+            scheduleSilentVadStandby(delayMs = 100L)
         }
     }
 
@@ -523,7 +668,7 @@ class VoiceController(
                 activeFinalUtteranceId = null
                 _state.value = _state.value.copy(isSpeakingGreeting = false)
                 if (triggerAutoListen && !manualStopRequested && _state.value.handsFreeEnabled) {
-                    scheduleSinglePostSpeechListen(delayMs = 150L)
+                    scheduleSilentVadStandby(delayMs = 100L)
                 }
             }
         }
@@ -535,6 +680,7 @@ class VoiceController(
         val clean = sanitizeForSmoothSpeech(text).ifBlank { DEFAULT_GREETING_TEXT }
         cancelScheduledAction()
         stopSilentVadStandby()
+        stopBargeInMonitor()
         stopListening()
         restoreAllMutedStreamsImmediately()
         manualStopRequested = false
@@ -552,6 +698,7 @@ class VoiceController(
         if (clean.isBlank()) return
         cancelScheduledAction()
         stopSilentVadStandby()
+        stopBargeInMonitor()
         stopListening()
         restoreAllMutedStreamsImmediately()
         manualStopRequested = false
@@ -575,7 +722,7 @@ class VoiceController(
 
     fun speakMessage(messageId: Long, rawMarkdown: String) {
         if (!ttsReady) {
-            scheduleSilentVadStandby(delayMs = 700L)
+            scheduleSilentVadStandby(delayMs = 120L)
             return
         }
         if (_state.value.speakingMessageId == messageId) {
@@ -584,11 +731,12 @@ class VoiceController(
         }
         val cleanText = sanitizeForSmoothSpeech(rawMarkdown).take(3200)
         if (cleanText.isBlank()) {
-            scheduleSilentVadStandby(delayMs = 700L)
+            scheduleSilentVadStandby(delayMs = 120L)
             return
         }
         cancelScheduledAction()
         stopSilentVadStandby()
+        stopBargeInMonitor()
         stopListening()
         restoreAllMutedStreamsImmediately()
         manualStopRequested = false
@@ -597,7 +745,11 @@ class VoiceController(
             speakingMessageId = messageId,
             isSpeakingGreeting = false
         )
-        speakChunkedSmoothly(cleanText, prefix = REPLY_PREFIX)
+        val started = speakChunkedSmoothly(cleanText, prefix = REPLY_PREFIX)
+        if (started) {
+            // Enable live full-duplex barge-in monitoring so user can interrupt anytime mid-reply
+            startBargeInMonitor()
+        }
     }
 
     private fun speakChunkedSmoothly(cleanText: String, prefix: String): Boolean {
@@ -616,7 +768,7 @@ class VoiceController(
             val status = engine.speak(sentence, queueMode, null, utteranceId)
             if (index == 0) firstStatus = status
             if (index < sentences.lastIndex) {
-                engine.playSilentUtterance(150L, TextToSpeech.QUEUE_ADD, "${prefix}${batchId}_p$index")
+                engine.playSilentUtterance(140L, TextToSpeech.QUEUE_ADD, "${prefix}${batchId}_p$index")
             }
         }
         return firstStatus == TextToSpeech.SUCCESS
@@ -657,10 +809,11 @@ class VoiceController(
         if (!next) {
             cancelScheduledAction()
             stopSilentVadStandby()
+            stopBargeInMonitor()
             stopListening()
             restoreAllMutedStreamsImmediately()
         } else if (continuousListeningActive && !isAgentBusy) {
-            scheduleSilentVadStandby(delayMs = 450L)
+            scheduleSilentVadStandby(delayMs = 100L)
         }
     }
 
@@ -673,7 +826,6 @@ class VoiceController(
             mainHandler.post { startListening(silentOnNoMatch) }
             return
         }
-        // CRITICAL: Never cut off Electron while it is speaking its greeting or replying!
         if (silentOnNoMatch &&
             (_state.value.isSpeakingGreeting ||
                 _state.value.speakingMessageId != null ||
@@ -692,6 +844,7 @@ class VoiceController(
             return
         }
         stopSilentVadStandby()
+        stopBargeInMonitor()
         if (!silentOnNoMatch) {
             stopSpeakingInternal(manual = false)
         }
@@ -770,9 +923,8 @@ class VoiceController(
                 )
                 restoreAllMutedStreamsImmediately()
 
-                // Switch immediately into 100% silent AudioRecord VAD standby so mic stays armed at all times with zero beeps
                 if (canEnterSilentStandby) {
-                    scheduleSilentVadStandby(delayMs = 100L)
+                    scheduleSilentVadStandby(delayMs = 80L)
                 }
             }
 
@@ -795,7 +947,7 @@ class VoiceController(
                     onFinalTranscript(best)
                 } else if (continuousListeningActive && !isAgentBusy && _state.value.handsFreeEnabled) {
                     lastSilentTimeoutAtMs = System.currentTimeMillis()
-                    scheduleSilentVadStandby(delayMs = 100L)
+                    scheduleSilentVadStandby(delayMs = 80L)
                 }
             }
 
@@ -824,8 +976,8 @@ class VoiceController(
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3200L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2400L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2800L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2100L)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 30000L)
         }
         recognizer.startListening(intent)
@@ -858,6 +1010,7 @@ class VoiceController(
     }
 
     private fun stopSpeakingInternal(manual: Boolean) {
+        stopBargeInMonitor()
         if (manual) {
             manualStopRequested = true
         }
@@ -872,7 +1025,9 @@ class VoiceController(
 
     private fun sanitizeForSmoothSpeech(text: String): String {
         return text
-            .replace(Regex("```[\\s\\S]*?```"), " Maine code niche screen par de diya hai. ")
+            .replace(Regex("```simulation[\\s\\S]*?```"), " Niche live simulation ready hai, aap values badal kar test kar sakte hain. ")
+            .replace(Regex("```[\\s\\S]*?```"), " Maine program aur output niche screen par de diya hai. ")
+            .replace(Regex("^\\|.*\\|$", RegexOption.MULTILINE), " ") // don't read raw markdown table borders aloud
             .replace(Regex("\\[([^\\]]+)\\]\\([^)]+\\)"), "$1")
             .replace(Regex("https?://\\S+"), "")
             .replace(Regex("^[\\s]*[-*•]+\\s+", RegexOption.MULTILINE), "")
@@ -889,6 +1044,7 @@ class VoiceController(
         continuousListeningActive = false
         cancelScheduledAction()
         stopSilentVadStandby()
+        stopBargeInMonitor()
         activeFinalUtteranceId = null
         greetingDoneRunnable?.let { mainHandler.removeCallbacks(it) }
         stopListening()

@@ -5,14 +5,31 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import com.example.ui.theme.CodeLanguagePalette
 import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.InkPrimary
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.StudioHighestSlate
 import com.example.ui.theme.SyntaxComment
 import com.example.ui.theme.SyntaxNumber
 import com.example.ui.theme.SyntaxPlain
 import com.example.ui.theme.codePaletteForLanguage
+import org.json.JSONObject
+
+data class SimulationInputSpec(
+    val key: String,
+    val label: String,
+    val defaultValue: Double
+)
+
+data class LiveSimulationSpec(
+    val title: String,
+    val inputs: List<SimulationInputSpec>,
+    val operation: String,
+    val outputLines: List<String>,
+    val hint: String
+)
 
 sealed interface MessageSegment {
     data class Prose(val text: String) : MessageSegment
@@ -20,6 +37,13 @@ sealed interface MessageSegment {
         val language: String,
         val code: String,
         val isStreamingOpen: Boolean = false
+    ) : MessageSegment
+    data class TableBlock(
+        val headers: List<String>,
+        val rows: List<List<String>>
+    ) : MessageSegment
+    data class SimulationBlock(
+        val spec: LiveSimulationSpec
     ) : MessageSegment
 }
 
@@ -31,12 +55,18 @@ fun parseMessageSegments(rawText: String): List<MessageSegment> {
 
     for (match in fenceRegex.findAll(rawText)) {
         if (match.range.first > cursor) {
-            val prose = rawText.substring(cursor, match.range.first).trim()
-            if (prose.isNotEmpty()) segments.add(MessageSegment.Prose(prose))
+            appendProseAndTables(rawText.substring(cursor, match.range.first), segments)
         }
-        val lang = match.groupValues[1].ifBlank { "code" }
+        val lang = match.groupValues[1].trim().ifBlank { "code" }
         val body = match.groupValues[2].trimEnd('\n')
-        segments.add(MessageSegment.CodeBlock(language = lang, code = body))
+        if (lang.equals("simulation", ignoreCase = true)) {
+            val parsed = parseSimulationSpec(body)
+            if (parsed != null) {
+                segments.add(MessageSegment.SimulationBlock(parsed))
+            }
+        } else {
+            segments.add(MessageSegment.CodeBlock(language = lang, code = body))
+        }
         cursor = match.range.last + 1
     }
 
@@ -44,29 +74,115 @@ fun parseMessageSegments(rawText: String): List<MessageSegment> {
         val tail = rawText.substring(cursor)
         val openFenceIdx = tail.indexOf("```")
         if (openFenceIdx >= 0) {
-            val before = tail.substring(0, openFenceIdx).trim()
-            if (before.isNotEmpty()) segments.add(MessageSegment.Prose(before))
+            appendProseAndTables(tail.substring(0, openFenceIdx), segments)
             val afterFence = tail.substring(openFenceIdx + 3)
             val newlineIdx = afterFence.indexOf('\n')
             val lang = if (newlineIdx >= 0) afterFence.substring(0, newlineIdx).trim().ifBlank { "code" } else "code"
             val partialCode = if (newlineIdx >= 0) afterFence.substring(newlineIdx + 1) else ""
-            segments.add(
-                MessageSegment.CodeBlock(
-                    language = lang,
-                    code = partialCode,
-                    isStreamingOpen = true
+            if (!lang.equals("simulation", ignoreCase = true)) {
+                segments.add(
+                    MessageSegment.CodeBlock(
+                        language = lang,
+                        code = partialCode,
+                        isStreamingOpen = true
+                    )
                 )
-            )
+            }
         } else {
-            val prose = tail.trim()
-            if (prose.isNotEmpty()) segments.add(MessageSegment.Prose(prose))
+            appendProseAndTables(tail, segments)
         }
     }
     return segments
 }
 
+private fun appendProseAndTables(rawChunk: String, out: MutableList<MessageSegment>) {
+    val lines = rawChunk.lines()
+    val proseBuffer = mutableListOf<String>()
+    var i = 0
+
+    fun flushProse() {
+        val joined = proseBuffer.joinToString("\n").trim()
+        if (joined.isNotEmpty()) {
+            out.add(MessageSegment.Prose(joined))
+        }
+        proseBuffer.clear()
+    }
+
+    while (i < lines.size) {
+        val current = lines[i].trim()
+        val next = lines.getOrNull(i + 1)?.trim().orEmpty()
+        if (isTableRow(current) && isTableDivider(next)) {
+            flushProse()
+            val headers = splitTableCells(current)
+            val rows = mutableListOf<List<String>>()
+            i += 2
+            while (i < lines.size && isTableRow(lines[i].trim())) {
+                rows.add(splitTableCells(lines[i].trim()))
+                i++
+            }
+            if (headers.isNotEmpty() && rows.isNotEmpty()) {
+                out.add(MessageSegment.TableBlock(headers = headers, rows = rows))
+            }
+        } else {
+            proseBuffer.add(lines[i])
+            i++
+        }
+    }
+    flushProse()
+}
+
+private fun isTableRow(line: String): Boolean {
+    return line.contains("|") && line.count { it == '|' } >= 2
+}
+
+private fun isTableDivider(line: String): Boolean {
+    if (!line.contains("|") || !line.contains("-")) return false
+    val stripped = line.replace("|", "").replace("-", "").replace(":", "").replace(" ", "")
+    return stripped.isEmpty()
+}
+
+private fun splitTableCells(line: String): List<String> {
+    return line.trim()
+        .removePrefix("|")
+        .removeSuffix("|")
+        .split("|")
+        .map { it.trim() }
+}
+
+private fun parseSimulationSpec(rawJson: String): LiveSimulationSpec? {
+    return try {
+        val obj = JSONObject(rawJson.trim())
+        val title = obj.optString("title", "Live simulation").ifBlank { "Live simulation" }
+        val operation = obj.optString("operation", "add").trim().lowercase()
+        val hint = obj.optString("hint", "Numbers change karke dekho, output automatically calculate hoga.")
+        val inputsArr = obj.optJSONArray("inputs") ?: return null
+        val inputs = (0 until inputsArr.length()).mapNotNull { idx ->
+            val item = inputsArr.optJSONObject(idx) ?: return@mapNotNull null
+            val key = item.optString("key", "").trim()
+            val label = item.optString("label", key).trim()
+            val def = item.optDouble("default", 0.0)
+            if (key.isNotEmpty()) SimulationInputSpec(key, label, def) else null
+        }
+        if (inputs.isEmpty()) return null
+        val outArr = obj.optJSONArray("outputLines")
+        val outputLines = if (outArr != null && outArr.length() > 0) {
+            (0 until outArr.length()).map { outArr.optString(it, "") }.filter { it.isNotBlank() }
+        } else {
+            listOf("Result: {result}")
+        }
+        LiveSimulationSpec(
+            title = title,
+            inputs = inputs.take(3),
+            operation = operation,
+            outputLines = outputLines,
+            hint = hint
+        )
+    } catch (_: Exception) {
+        null
+    }
+}
+
 private val CODE_KEYWORDS = setOf(
-    // Kotlin / Java / Swift / C# / Dart
     "fun", "val", "var", "class", "object", "interface", "data", "sealed", "enum", "struct",
     "return", "if", "else", "when", "switch", "case", "default", "break", "continue",
     "for", "while", "do", "try", "catch", "finally", "throw", "throws",
@@ -74,17 +190,13 @@ private val CODE_KEYWORDS = setOf(
     "abstract", "override", "suspend", "extends", "implements", "this", "super", "new",
     "void", "int", "long", "float", "double", "char", "bool", "boolean", "byte", "short",
     "true", "false", "null", "nil", "nullptr",
-    // C / C++
     "include", "define", "using", "namespace", "std", "cout", "cin", "endl", "printf", "scanf",
     "template", "typename", "virtual", "const", "constexpr", "auto", "sizeof", "typedef",
-    // Python
     "def", "lambda", "elif", "pass", "yield", "with", "as", "in", "not", "and", "or", "is",
     "from", "None", "True", "False", "self", "print", "range", "len",
-    // JS / TS / Rust / Go / PHP
     "async", "await", "let", "function", "export", "typeof", "instanceof",
     "fn", "mut", "pub", "match", "impl", "trait", "mod", "use", "crate",
     "func", "defer", "go", "chan", "map", "echo",
-    // SQL
     "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET",
     "DELETE", "CREATE", "TABLE", "ALTER", "DROP", "JOIN", "LEFT", "INNER", "ON",
     "GROUP", "ORDER", "BY", "LIMIT", "AS", "AND", "OR"
@@ -152,7 +264,11 @@ fun formatProseMarkdown(raw: String): AnnotatedString = buildAnnotatedString {
         appendInlineStyled(cleanLine)
         if (isHeading) {
             addStyle(
-                SpanStyle(color = ElectricCyan, fontWeight = FontWeight.SemiBold),
+                SpanStyle(
+                    color = InkPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 18.sp
+                ),
                 lineStart,
                 length
             )
@@ -172,7 +288,7 @@ private fun AnnotatedString.Builder.appendInlineStyled(text: String) {
         if (token.startsWith("**") && token.endsWith("**")) {
             val start = length
             append(token.substring(2, token.length - 2))
-            addStyle(SpanStyle(fontWeight = FontWeight.SemiBold), start, length)
+            addStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = InkPrimary), start, length)
         } else if (token.startsWith("`") && token.endsWith("`")) {
             val start = length
             append(" " + token.substring(1, token.length - 1) + " ")
