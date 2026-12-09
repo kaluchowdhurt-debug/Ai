@@ -68,6 +68,7 @@ class VoiceController(
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private var currentTtsIsBengali = false
     private var pendingGreetingText: String? = null
     private var greetingDoneRunnable: Runnable? = null
     private var scheduledActionRunnable: Runnable? = null
@@ -768,8 +769,41 @@ class VoiceController(
         }
     }
 
+    private fun applyVoiceLocaleForText(engine: TextToSpeech, text: String) {
+        val isBengali = Regex("[\\u0980-\\u09FF]").containsMatchIn(text)
+        if (isBengali == currentTtsIsBengali) return
+        if (isBengali) {
+            val bnLocale = Locale("bn", "IN")
+            val voices = try {
+                engine.voices.orEmpty()
+            } catch (_: Exception) {
+                emptySet()
+            }
+            val bnVoice = voices
+                .filter { it.locale.language.equals("bn", ignoreCase = true) }
+                .maxByOrNull { v ->
+                    val n = v.name.lowercase()
+                    var s = if (v.locale.country.equals("IN", true)) 30 else 15
+                    if (n.contains("female") || n.contains("bn-in-x-bnf") || n.contains("bn-in-x-bna")) s += 40
+                    if (!v.isNetworkConnectionRequired) s += 15
+                    s
+                }
+            if (bnVoice != null) {
+                engine.voice = bnVoice
+                currentTtsIsBengali = true
+            } else if (engine.isLanguageAvailable(bnLocale) >= TextToSpeech.LANG_AVAILABLE) {
+                engine.language = bnLocale
+                currentTtsIsBengali = true
+            }
+        } else {
+            configureVelvetyFemaleVoice(engine)
+            currentTtsIsBengali = false
+        }
+    }
+
     private fun speakChunkedSmoothly(cleanText: String, prefix: String): Boolean {
         val engine = tts ?: return false
+        applyVoiceLocaleForText(engine, cleanText)
         val sentences = splitIntoSmoothSentences(cleanText)
         if (sentences.isEmpty()) return false
 
@@ -1042,7 +1076,8 @@ class VoiceController(
 
     private fun sanitizeForSmoothSpeech(text: String): String {
         return text
-            .replace(Regex("```simulation[\\s\\S]*?```"), " Niche live simulation ready hai, aap values badal kar test kar sakte hain. ")
+            .replace(Regex("```action[\\s\\S]*?```", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("```simulation[\\s\\S]*?```", RegexOption.IGNORE_CASE), " Niche live simulation ready hai, aap values badal kar test kar sakte hain. ")
             .replace(Regex("```[\\s\\S]*?```"), " Maine program aur output niche screen par de diya hai. ")
             .replace(Regex("^\\|.*\\|$", RegexOption.MULTILINE), " ") // don't read raw markdown table borders aloud
             .replace(Regex("\\[([^\\]]+)\\]\\([^)]+\\)"), "$1")

@@ -92,45 +92,58 @@ object VoiceCommandParser {
     }
 
     private fun matchesEnableBackground(text: String): Boolean {
-        val hasBg = listOf("background", "back ground", "piche", "peeche", "बैकग्राउंड").any { text.contains(it) }
+        val hasBg = listOf("background", "back ground", "piche", "peeche", "बैकग्राउंड", "ব্যাকগ্রাউন্ড").any { text.contains(it) }
         val hasOn = listOf(
             "active", "on", "chalu", "raho", "rahna", "rehna", "run", "start", "enable", "keep", "chalao",
-            "एक्टिव", "ऑन", "चालू", "रहो"
+            "एक्टिव", "ऑन", "चालू", "रहो", "চালু", "অ্যাক্টিভ", "থাকো"
         ).any { text.contains(it) }
-        val hasOff = listOf("off", "band", "stop", "disable", "बंद").any { text.contains(it) }
+        val hasOff = listOf("off", "band", "stop", "disable", "बंद", "বন্ধ").any { text.contains(it) }
         return hasBg && hasOn && !hasOff
     }
 
     private fun matchesDisableBackground(text: String): Boolean {
-        val hasBg = listOf("background", "back ground", "बैकग्राउंड").any { text.contains(it) }
-        val hasOff = listOf("off", "band", "stop", "disable", "hata", "close", "बंद", "ऑफ").any { text.contains(it) }
+        val hasBg = listOf("background", "back ground", "बैकग्राउंड", "ব্যাকগ্রাউন্ড").any { text.contains(it) }
+        val hasOff = listOf("off", "band", "stop", "disable", "hata", "close", "बंद", "ऑफ", "বন্ধ").any { text.contains(it) }
         return hasBg && hasOff
     }
 
     private fun matchesSetLiveWallpaper(text: String): Boolean {
-        val hasWallpaper = listOf("wallpaper", "wall paper", "home screen", "homescreen", "mobile screen", "वॉलपेपर", "होम स्क्रीन").any {
-            text.contains(it)
-        }
-        val hasLogoOr3d = listOf("3d", "logo", "live", "electron", "ghum", "spin", "rotate", "laga", "set", "लगा", "सेट").any {
-            text.contains(it)
-        }
+        val hasWallpaper = listOf(
+            "wallpaper", "wall paper", "home screen", "homescreen", "mobile screen",
+            "वॉलपेपर", "होम स्क्रीन", "ওয়ালপেপার", "হোম স্ক্রিন"
+        ).any { text.contains(it) }
+        val hasLogoOr3d = listOf(
+            "3d", "logo", "live", "electron", "ghum", "spin", "rotate", "laga", "set",
+            "लगा", "सेट", "লাগাও", "সেট"
+        ).any { text.contains(it) }
         return hasWallpaper && hasLogoOr3d
     }
 
     private fun matchesPermissionsHub(text: String): Boolean {
-        val hasPerm = listOf("permission", "permissions", "setting", "settings", "battery", "accessibility", "परमिशन", "सेटिंग").any {
-            text.contains(it)
-        }
-        val hasAction = listOf("khol", "open", "dikha", "show", "active", "all time", "background", "allow", "खोल", "दिखा").any {
-            text.contains(it)
-        }
+        val isSpecificOsSetting = listOf(
+            "wifi", "wi-fi", "bluetooth", "display", "brightness", "sound", "volume",
+            "location", "gps", "security", "lock", "वाईफाई", "ब्लूटूथ"
+        ).any { text.contains(it) }
+        if (isSpecificOsSetting) return false
+
+        val hasPerm = listOf(
+            "permission", "permissions", "all time active", "all-time active",
+            "electron setting", "jarvis setting", "battery optimization",
+            "परमिशन", "পারমিশন"
+        ).any { text.contains(it) }
+        val hasAction = listOf(
+            "khol", "open", "dikha", "show", "active", "all time", "background", "allow", "setup",
+            "खोल", "दिखा", "খোলো", "দেখাও"
+        ).any { text.contains(it) }
         return hasPerm && hasAction
     }
 
     private fun matchesStopSpeakingOnly(text: String): Boolean {
         val exact = setOf(
-            "ruko", "ruk jao", "stop", "chup", "chup raho", "quiet", "shant", "bas", "bas karo",
-            "band karo bolna", "bolna band karo", "रुको", "चुप", "बस"
+            "ruko", "ruk jao", "stop", "cancel", "abort", "stop execution", "cancel execution",
+            "chup", "chup raho", "quiet", "shant", "bas", "bas karo",
+            "band karo bolna", "bolna band karo", "रुको", "रुक जाओ", "चुप", "बस", "कैंसिल",
+            "থামো", "বন্ধ করো", "চুপ করো"
         )
         return text in exact
     }
@@ -260,7 +273,9 @@ object VoiceCommandParser {
             "what do i look like", "what am i wearing", "what am i holding", "what is in my hand",
             "what is behind me", "what is around me", "describe what you see",
             "मुझे देखो", "मैं क्या कर रहा", "मैं क्या कर रही", "मैं कैसा लग", "मैं कैसी लग",
-            "मेरे हाथ में", "मेरे पीछे क्या", "आस पास क्या", "देख कर बता"
+            "मेरे हाथ में", "मेरे पीछे क्या", "आस पास क्या", "देख कर बता",
+            "আমাকে দেখো", "আমি কী করছি", "আমি কি করছি", "আমার হাতে কী", "আমার হাতে কি", "আমাকে কেমন লাগছে",
+            "ami ki korchi", "amake dekho", "amar hate ki"
         )
         return lookPhrases.any { text.contains(it) }
     }

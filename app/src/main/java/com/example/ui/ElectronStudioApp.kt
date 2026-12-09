@@ -122,6 +122,7 @@ fun ElectronStudioApp(
     val faceVerified by viewModel.faceVerified.collectAsStateWithLifecycle()
     val isPreparingGreeting by viewModel.isPreparingGreeting.collectAsState()
     val isBackgroundActive by ElectronBackgroundService.isRunning.collectAsState()
+    val actionResultsByMessageId by viewModel.actionResultsByMessageId.collectAsState()
 
     val latestHonorific by rememberUpdatedState(currentHonorific)
     val latestDockVisible by rememberUpdatedState(
@@ -552,6 +553,10 @@ fun ElectronStudioApp(
             when (event) {
                 is WorkspaceEvent.Toast -> snackbarHostState.showSnackbar(event.message)
                 is WorkspaceEvent.SpeakAgentReply -> voiceController.speakMessage(event.messageId, event.text)
+                is WorkspaceEvent.SuppressNextReturnGreeting -> skipNextReturnGreeting = true
+                is WorkspaceEvent.OpenFilePicker -> latestLaunchFilePicker()
+                is WorkspaceEvent.TriggerVoiceListen -> voiceController.triggerManualListen()
+                is WorkspaceEvent.SpeakQuick -> voiceController.speakQuickConfirmation(event.text)
             }
         }
     }
@@ -690,7 +695,9 @@ fun ElectronStudioApp(
                             onClearWorkflow = viewModel::clearActiveWorkflow,
                             onCopiedToast = { msg ->
                                 scope.launch { snackbarHostState.showSnackbar(msg) }
-                            }
+                            },
+                            actionResultsByMessageId = actionResultsByMessageId,
+                            onRerunAction = viewModel::rerunAgentAction
                         )
                     }
 
@@ -886,14 +893,14 @@ private fun StudioTopChromeBar(
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )
                     }
-                } else if (!honorificBadge.isNullOrBlank()) {
+                } else {
                     Spacer(Modifier.width(8.dp))
                     Surface(
                         shape = RoundedCornerShape(6.dp),
                         color = ElectricCyan.copy(alpha = 0.14f)
                     ) {
                         Text(
-                            text = honorificBadge,
+                            text = if (!honorificBadge.isNullOrBlank()) "JARVIS-X • $honorificBadge" else "JARVIS-X",
                             style = MonoBadgeStyle,
                             color = ElectricCyan,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)

@@ -18,12 +18,19 @@ import com.example.data.PromptWorkflowEntity
 import com.example.data.SmartNoteEntity
 import com.example.data.TaskPlanWithSteps
 import com.example.data.WorkspaceRepository
+import com.example.device.AgentToolAction
+import com.example.device.AutonomousActionEngine
+import com.example.device.JarvisHostCallbacks
+import com.example.device.ToolExecutionResult
+import com.example.device.ToolExecutionStatus
+import com.example.device.WebAgentHelper
 import com.google.firebase.FirebaseApp
 import java.util.Calendar
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -71,6 +78,10 @@ sealed interface PlanGenState {
 sealed interface WorkspaceEvent {
     data class Toast(val message: String) : WorkspaceEvent
     data class SpeakAgentReply(val messageId: Long, val text: String) : WorkspaceEvent
+    data object SuppressNextReturnGreeting : WorkspaceEvent
+    data object OpenFilePicker : WorkspaceEvent
+    data object TriggerVoiceListen : WorkspaceEvent
+    data class SpeakQuick(val text: String) : WorkspaceEvent
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -113,6 +124,9 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
     private val _pendingGreeting = MutableStateFlow<Pair<Long, String>?>(null)
     val pendingGreeting: StateFlow<Pair<Long, String>?> = _pendingGreeting.asStateFlow()
 
+    private val _actionResultsByMessageId = MutableStateFlow<Map<Long, List<ToolExecutionResult>>>(emptyMap())
+    val actionResultsByMessageId: StateFlow<Map<Long, List<ToolExecutionResult>>> = _actionResultsByMessageId.asStateFlow()
+
     val sessions: StateFlow<List<ChatSessionEntity>> = workspaceRepository.sessions
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -146,7 +160,29 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
     private val _isPreparingGreeting = MutableStateFlow(false)
     val isPreparingGreeting: StateFlow<Boolean> = _isPreparingGreeting.asStateFlow()
 
+    private val _isExecutingActions = MutableStateFlow(false)
+    val isExecutingActions: StateFlow<Boolean> = _isExecutingActions.asStateFlow()
+
     private var activeChatJob: Job? = null
+    private var activeActionJob: Job? = null
+
+    private val jarvisCallbacks = object : JarvisHostCallbacks {
+        override fun onRequestFilePicker() {
+            _events.tryEmit(WorkspaceEvent.OpenFilePicker)
+        }
+
+        override fun onRequestSpeechListen() {
+            _events.tryEmit(WorkspaceEvent.TriggerVoiceListen)
+        }
+
+        override fun onRequestSpeechSpeak(text: String) {
+            _events.tryEmit(WorkspaceEvent.SpeakQuick(text))
+        }
+
+        override fun onSuppressNextReturnGreeting() {
+            _events.tryEmit(WorkspaceEvent.SuppressNextReturnGreeting)
+        }
+    }
 
     init {
         viewModelScope.launch {
@@ -325,10 +361,17 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun cancelActiveResponse() {
+        val wasExecutingActions = activeActionJob?.isActive == true
         activeChatJob?.cancel()
         activeChatJob = null
+        activeActionJob?.cancel()
+        activeActionJob = null
+        _isExecutingActions.value = false
         if (_streamState.value is AgentStreamState.Thinking || _streamState.value is AgentStreamState.Streaming) {
             _streamState.value = AgentStreamState.Idle
+        }
+        if (wasExecutingActions) {
+            _events.tryEmit(WorkspaceEvent.Toast("Execution stopped"))
         }
     }
 
@@ -541,6 +584,11 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
                     imagePath = savedImagePath
                 )
 
+                val liveWebContext: String? = resolveLiveWebContext(
+                    promptText = promptText,
+                    hasAttachments = attachedUri != null || attachedFile != null || ephemeralLiveFrame != null
+                )
+
                 val fullReply = aiRepository.streamChatResponse(
                     history = historyTurns,
                     userPrompt = promptText,
@@ -550,6 +598,7 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
                     attachedBitmap = bitmap,
                     attachedFile = loadedFile,
                     isLiveCameraFrame = ephemeralLiveFrame != null,
+                    liveWebContext = liveWebContext,
                     onDelta = { partial ->
                         _streamState.value = AgentStreamState.Streaming(partial)
                     }
@@ -562,6 +611,13 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
                         content = fullReply
                     )
                     _streamState.value = AgentStreamState.Idle
+
+                    // Autonomously execute & verify any authorized action blocks emitted by Electron
+                    val actions = AutonomousActionEngine.extractActionsFromReply(fullReply)
+                    if (actions.isNotEmpty()) {
+                        executeAndRecordActions(savedMsgId, actions)
+                    }
+
                     if (autoSpeak) {
                         _events.tryEmit(WorkspaceEvent.SpeakAgentReply(savedMsgId, fullReply))
                     }
@@ -617,6 +673,100 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
 
     fun dismissStreamError() {
         _streamState.value = AgentStreamState.Idle
+    }
+
+    private suspend fun resolveLiveWebContext(
+        promptText: String,
+        hasAttachments: Boolean
+    ): String? {
+        if (promptText.isBlank()) return null
+        val urlInPrompt = WebAgentHelper.extractFirstUrl(promptText)
+        if (urlInPrompt != null) {
+            val fetched = WebAgentHelper.fetchPublicWebPage(urlInPrompt)
+            return if (fetched.success) {
+                buildString {
+                    appendLine("Fetched URL: ${fetched.url}")
+                    if (fetched.title.isNotBlank()) appendLine("Page Title: ${fetched.title}")
+                    appendLine("Readable Content:")
+                    append(fetched.excerpt)
+                }
+            } else {
+                "Attempted to read ${fetched.url}, failed with: ${fetched.error ?: "unavailable"}"
+            }
+        }
+        if (!hasAttachments && WebAgentHelper.shouldRunLiveWebSearch(promptText)) {
+            return WebAgentHelper.searchPublicWeb(promptText)
+        }
+        return null
+    }
+
+    private fun executeAndRecordActions(messageId: Long, actions: List<AgentToolAction>) {
+        activeActionJob?.cancel()
+        val appContext = getApplication<Application>().applicationContext
+        activeActionJob = viewModelScope.launch {
+            _isExecutingActions.value = true
+            val results = mutableListOf<ToolExecutionResult>()
+            try {
+                actions.forEachIndexed { index, action ->
+                    // Publish live EXECUTING status for this step
+                    val runningSlot = ToolExecutionResult(
+                        tool = action.tool,
+                        label = action.label,
+                        status = ToolExecutionStatus.EXECUTING,
+                        detail = "Executing ${action.label}…"
+                    )
+                    if (results.size <= index) results.add(runningSlot) else results[index] = runningSlot
+                    _actionResultsByMessageId.value = _actionResultsByMessageId.value + (messageId to results.toList())
+
+                    val verified = AutonomousActionEngine.execute(appContext, action, jarvisCallbacks)
+                    results[index] = verified
+                    _actionResultsByMessageId.value = _actionResultsByMessageId.value + (messageId to results.toList())
+
+                    if (index < actions.lastIndex) {
+                        delay(320L)
+                    }
+                }
+
+                val firstIssue = results.firstOrNull {
+                    it.status == ToolExecutionStatus.FAILED ||
+                        it.status == ToolExecutionStatus.TOOL_NOT_AVAILABLE ||
+                        it.status == ToolExecutionStatus.PERMISSION_REQUIRED
+                }
+                if (firstIssue != null) {
+                    _events.tryEmit(WorkspaceEvent.Toast("${firstIssue.status.badgeText}: ${firstIssue.detail}"))
+                } else if (results.size == 1 && !AutonomousActionEngine.launchesExternalActivity(results[0].tool)) {
+                    _events.tryEmit(WorkspaceEvent.Toast(results[0].detail))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                _isExecutingActions.value = false
+                activeActionJob = null
+            }
+        }
+    }
+
+    fun rerunAgentAction(messageId: Long, actionIndex: Int, action: AgentToolAction) {
+        val appContext = getApplication<Application>().applicationContext
+        viewModelScope.launch {
+            val before = _actionResultsByMessageId.value[messageId].orEmpty().toMutableList()
+            val executingPlaceholder = ToolExecutionResult(
+                tool = action.tool,
+                label = action.label,
+                status = ToolExecutionStatus.EXECUTING,
+                detail = "Executing ${action.label}…"
+            )
+            while (before.size <= actionIndex) before.add(executingPlaceholder)
+            before[actionIndex] = executingPlaceholder
+            _actionResultsByMessageId.value = _actionResultsByMessageId.value + (messageId to before.toList())
+
+            val result = AutonomousActionEngine.execute(appContext, action, jarvisCallbacks)
+            val after = _actionResultsByMessageId.value[messageId].orEmpty().toMutableList()
+            while (after.size <= actionIndex) after.add(result)
+            after[actionIndex] = result
+            _actionResultsByMessageId.value = _actionResultsByMessageId.value + (messageId to after.toList())
+            _events.tryEmit(WorkspaceEvent.Toast("${result.status.badgeText}: ${result.detail}"))
+        }
     }
 
     fun pinMessageAsSmartNote(message: ChatMessageEntity) {

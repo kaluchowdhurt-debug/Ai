@@ -6,6 +6,8 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
+import com.example.device.AgentToolAction
+import com.example.device.AutonomousActionEngine
 import com.example.ui.theme.CodeLanguagePalette
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.InkPrimary
@@ -45,6 +47,11 @@ sealed interface MessageSegment {
     data class SimulationBlock(
         val spec: LiveSimulationSpec
     ) : MessageSegment
+    data class ActionBlock(
+        val action: AgentToolAction,
+        val rawJson: String
+    ) : MessageSegment
+    data object ActionPending : MessageSegment
 }
 
 fun parseMessageSegments(rawText: String): List<MessageSegment> {
@@ -59,13 +66,22 @@ fun parseMessageSegments(rawText: String): List<MessageSegment> {
         }
         val lang = match.groupValues[1].trim().ifBlank { "code" }
         val body = match.groupValues[2].trimEnd('\n')
-        if (lang.equals("simulation", ignoreCase = true)) {
-            val parsed = parseSimulationSpec(body)
-            if (parsed != null) {
-                segments.add(MessageSegment.SimulationBlock(parsed))
+        when {
+            lang.equals("simulation", ignoreCase = true) -> {
+                val parsed = parseSimulationSpec(body)
+                if (parsed != null) {
+                    segments.add(MessageSegment.SimulationBlock(parsed))
+                }
             }
-        } else {
-            segments.add(MessageSegment.CodeBlock(language = lang, code = body))
+            lang.equals("action", ignoreCase = true) -> {
+                val parsedAction = AutonomousActionEngine.parseActionJson(body)
+                if (parsedAction != null) {
+                    segments.add(MessageSegment.ActionBlock(action = parsedAction, rawJson = body))
+                }
+            }
+            else -> {
+                segments.add(MessageSegment.CodeBlock(language = lang, code = body))
+            }
         }
         cursor = match.range.last + 1
     }
@@ -77,16 +93,22 @@ fun parseMessageSegments(rawText: String): List<MessageSegment> {
             appendProseAndTables(tail.substring(0, openFenceIdx), segments)
             val afterFence = tail.substring(openFenceIdx + 3)
             val newlineIdx = afterFence.indexOf('\n')
-            val lang = if (newlineIdx >= 0) afterFence.substring(0, newlineIdx).trim().ifBlank { "code" } else "code"
+            val lang = if (newlineIdx >= 0) afterFence.substring(0, newlineIdx).trim().ifBlank { "code" } else afterFence.trim()
             val partialCode = if (newlineIdx >= 0) afterFence.substring(newlineIdx + 1) else ""
-            if (!lang.equals("simulation", ignoreCase = true)) {
-                segments.add(
-                    MessageSegment.CodeBlock(
-                        language = lang,
-                        code = partialCode,
-                        isStreamingOpen = true
+            when {
+                lang.equals("action", ignoreCase = true) -> {
+                    segments.add(MessageSegment.ActionPending)
+                }
+                lang.equals("simulation", ignoreCase = true) -> Unit
+                else -> {
+                    segments.add(
+                        MessageSegment.CodeBlock(
+                            language = lang.ifBlank { "code" },
+                            code = partialCode,
+                            isStreamingOpen = true
+                        )
                     )
-                )
+                }
             }
         } else {
             appendProseAndTables(tail, segments)

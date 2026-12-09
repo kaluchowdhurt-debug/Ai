@@ -70,6 +70,8 @@ import com.example.R
 import com.example.data.ChatMessageEntity
 import com.example.data.PendingFileAttachment
 import com.example.data.PromptWorkflowEntity
+import com.example.device.AgentToolAction
+import com.example.device.ToolExecutionResult
 import com.example.device.VoiceUiState
 import com.example.ui.AgentStreamState
 import com.example.ui.CommandDockMode
@@ -79,6 +81,8 @@ import com.example.ui.components.LiveCodeCard
 import com.example.ui.components.LiveSimulationCard
 import com.example.ui.components.MarkdownTableView
 import com.example.ui.components.MessageSegment
+import com.example.ui.components.PendingActionPill
+import com.example.ui.components.VerifiedActionCard
 import com.example.ui.components.formatProseMarkdown
 import com.example.ui.components.parseMessageSegments
 import com.example.ui.theme.ElectricCyan
@@ -122,6 +126,8 @@ fun AgentChatPane(
     onSelectWorkflow: (PromptWorkflowEntity) -> Unit,
     onClearWorkflow: () -> Unit,
     onCopiedToast: (String) -> Unit,
+    actionResultsByMessageId: Map<Long, List<ToolExecutionResult>> = emptyMap(),
+    onRerunAction: (Long, Int, AgentToolAction) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val listState = rememberLazyListState()
@@ -212,7 +218,9 @@ fun AgentChatPane(
                             BorderlessAgentReply(
                                 message = msg,
                                 isSpeaking = voiceState.speakingMessageId == msg.id,
+                                actionResults = actionResultsByMessageId[msg.id].orEmpty(),
                                 onSpeak = { onSpeakMessage(msg.id, msg.content) },
+                                onRerunAction = { actionIdx, action -> onRerunAction(msg.id, actionIdx, action) },
                                 onCopied = onCopiedToast
                             )
                         }
@@ -477,13 +485,16 @@ private fun SleekUserPill(
 private fun BorderlessAgentReply(
     message: ChatMessageEntity,
     isSpeaking: Boolean,
+    actionResults: List<ToolExecutionResult>,
     onSpeak: () -> Unit,
+    onRerunAction: (Int, AgentToolAction) -> Unit,
     onCopied: (String) -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
     val segments = remember(message.content) { parseMessageSegments(message.content) }
 
     Column(modifier = Modifier.fillMaxWidth()) {
+        var actionOrdinal = 0
         segments.forEachIndexed { idx, segment ->
             when (segment) {
                 is MessageSegment.Prose -> {
@@ -513,6 +524,19 @@ private fun BorderlessAgentReply(
 
                 is MessageSegment.SimulationBlock -> {
                     LiveSimulationCard(spec = segment.spec)
+                }
+
+                is MessageSegment.ActionBlock -> {
+                    val currentActionIdx = actionOrdinal++
+                    VerifiedActionCard(
+                        action = segment.action,
+                        result = actionResults.getOrNull(currentActionIdx),
+                        onRerun = { onRerunAction(currentActionIdx, segment.action) }
+                    )
+                }
+
+                is MessageSegment.ActionPending -> {
+                    PendingActionPill()
                 }
             }
             if (idx < segments.lastIndex) {
@@ -590,6 +614,18 @@ private fun BorderlessStreamingReply(
 
                 is MessageSegment.SimulationBlock -> {
                     LiveSimulationCard(spec = segment.spec)
+                }
+
+                is MessageSegment.ActionBlock -> {
+                    VerifiedActionCard(
+                        action = segment.action,
+                        result = null,
+                        onRerun = {}
+                    )
+                }
+
+                is MessageSegment.ActionPending -> {
+                    PendingActionPill()
                 }
             }
             if (idx < segments.lastIndex) Spacer(Modifier.height(12.dp))
