@@ -27,4 +27,6 @@
     <string name="voice_unavailable">Speech recognition is unavailable on this device.</string>
     <string name="live_wallpaper_label">Electron 3D Live</string>
     <string name="live_wallpaper_description">Rotating 3D holographic Electron AI atom logo for your mobile home screen.</string>
+    <string name="accessibility_service_label">Electron AI Touch &amp; Scroll</string>
+    <string name="accessibility_service_description">Allows Electron AI to perform hands-free screen taps, scrolling, swiping, and navigation only when you command it. Never reads passwords or OTPs.</string>
 </resources>

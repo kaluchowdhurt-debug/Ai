@@ -20,6 +20,7 @@ import com.example.data.TaskPlanWithSteps
 import com.example.data.WorkspaceRepository
 import com.example.device.AgentToolAction
 import com.example.device.AutonomousActionEngine
+import com.example.device.ElectronScreenShareService
 import com.example.device.JarvisHostCallbacks
 import com.example.device.ToolExecutionResult
 import com.example.device.ToolExecutionStatus
@@ -82,6 +83,9 @@ sealed interface WorkspaceEvent {
     data object OpenFilePicker : WorkspaceEvent
     data object TriggerVoiceListen : WorkspaceEvent
     data class SpeakQuick(val text: String) : WorkspaceEvent
+    data object RequestAccessibilitySetup : WorkspaceEvent
+    data object StartScreenShare : WorkspaceEvent
+    data object StopScreenShare : WorkspaceEvent
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -181,6 +185,18 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
 
         override fun onSuppressNextReturnGreeting() {
             _events.tryEmit(WorkspaceEvent.SuppressNextReturnGreeting)
+        }
+
+        override fun onRequestAccessibilitySetup() {
+            _events.tryEmit(WorkspaceEvent.RequestAccessibilitySetup)
+        }
+
+        override fun onRequestStartScreenShare() {
+            _events.tryEmit(WorkspaceEvent.StartScreenShare)
+        }
+
+        override fun onRequestStopScreenShare() {
+            _events.tryEmit(WorkspaceEvent.StopScreenShare)
         }
     }
 
@@ -525,6 +541,7 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
         activeChatJob?.cancel()
         activeChatJob = viewModelScope.launch {
             _streamState.value = AgentStreamState.Thinking
+            var ephemeralScreenFrame: Bitmap? = null
             try {
                 if (!ensureFirebaseInitialized()) {
                     _streamState.value = AgentStreamState.Error(
@@ -546,7 +563,10 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
                     null
                 }
                 val savedImagePath = compressed?.first ?: loadedFile?.savedImagePath
-                val bitmap = compressed?.second ?: ephemeralLiveFrame
+                if (compressed == null && ephemeralLiveFrame == null && ElectronScreenShareService.isSharing.value) {
+                    ephemeralScreenFrame = ElectronScreenShareService.captureCurrentScreenBitmap()
+                }
+                val bitmap = compressed?.second ?: ephemeralLiveFrame ?: ephemeralScreenFrame
 
                 val sessionId = _activeSessionId.value ?: workspaceRepository.createSession(
                     title = deriveSessionTitle(
@@ -598,6 +618,7 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
                     attachedBitmap = bitmap,
                     attachedFile = loadedFile,
                     isLiveCameraFrame = ephemeralLiveFrame != null,
+                    isLiveScreenFrame = ephemeralScreenFrame != null,
                     liveWebContext = liveWebContext,
                     onDelta = { partial ->
                         _streamState.value = AgentStreamState.Streaming(partial)
@@ -658,6 +679,7 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
                 )
             } finally {
                 ephemeralLiveFrame?.recycle()
+                ephemeralScreenFrame?.recycle()
                 activeChatJob = null
             }
         }
@@ -723,7 +745,15 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
                     _actionResultsByMessageId.value = _actionResultsByMessageId.value + (messageId to results.toList())
 
                     if (index < actions.lastIndex) {
-                        delay(320L)
+                        val nextTool = actions[index + 1].tool
+                        val waitMs = if (AutonomousActionEngine.launchesExternalActivity(action.tool) &&
+                            (nextTool.startsWith("screen.") || nextTool.startsWith("keyboard."))
+                        ) {
+                            1250L
+                        } else {
+                            320L
+                        }
+                        delay(waitMs)
                     }
                 }
 

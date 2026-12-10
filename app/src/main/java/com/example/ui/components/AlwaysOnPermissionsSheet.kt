@@ -19,11 +19,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -33,6 +38,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,11 +59,15 @@ fun AlwaysOnPermissionsSheet(
     hasMicPermission: Boolean,
     hasCameraPermission: Boolean,
     hasNotificationPermission: Boolean,
+    hasAccessibilityTouchEnabled: Boolean,
     isBackgroundActive: Boolean,
+    isScreenShareActive: Boolean,
     onRequestMic: () -> Unit,
     onRequestCamera: () -> Unit,
     onRequestNotifications: () -> Unit,
+    onRequestAccessibilityTouch: () -> Unit,
     onToggleBackgroundActive: () -> Unit,
+    onToggleScreenShare: () -> Unit,
     onOpenAppBatterySettings: () -> Unit,
     onOpenLiveWallpaper: () -> Unit,
     onDismiss: () -> Unit
@@ -128,7 +138,7 @@ fun AlwaysOnPermissionsSheet(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "App minimize rehne par bhi sunna aur jawab dena",
+                                text = "Bina baar-baar beep kiye chupchap chalu rehta hai — 'band karo' bolne tak active",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -142,6 +152,61 @@ fun AlwaysOnPermissionsSheet(
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = ElectricInk,
                             checkedTrackColor = AgentEmerald
+                        )
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            // 1b. Live Screen Share master switch
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(
+                    1.dp,
+                    if (isScreenShareActive) ElectricCyan.copy(alpha = 0.65f) else StudioHairline
+                )
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CastConnected,
+                            contentDescription = null,
+                            tint = if (isScreenShareActive) ElectricCyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                text = "Live Screen Share",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "'Screen share karo' se ON aur 'screen share band karo' se OFF karein",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = isScreenShareActive,
+                        onCheckedChange = { onToggleScreenShare() },
+                        modifier = Modifier.testTag("sheet_screen_share_switch"),
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = ElectricInk,
+                            checkedTrackColor = ElectricCyan
                         )
                     )
                 }
@@ -184,6 +249,16 @@ fun AlwaysOnPermissionsSheet(
                         actionLabel = "ALLOW",
                         testTag = "perm_notif_row",
                         onClick = onRequestNotifications
+                    )
+                    HorizontalDivider(color = StudioHairline)
+                    PermissionRowItem(
+                        icon = Icons.Rounded.TouchApp,
+                        title = "Screen Touch & Scroll (Accessibility)",
+                        subtitle = "Bol kar screen touch, scroll, swipe aur back karne ke liye",
+                        granted = hasAccessibilityTouchEnabled,
+                        actionLabel = "ENABLE",
+                        testTag = "perm_accessibility_touch_row",
+                        onClick = onRequestAccessibilityTouch
                     )
                 }
             }
@@ -375,4 +450,69 @@ private fun ActionShortcutRow(
             )
         }
     }
+}
+
+@Composable
+fun AccessibilityTouchDisclosureDialog(
+    onOpenSettings: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.TouchApp,
+                contentDescription = null,
+                tint = ElectricCyan,
+                modifier = Modifier.size(28.dp)
+            )
+        },
+        title = {
+            Text(
+                text = "Enable Hands-Free Screen Touch & Scroll",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Electron AI uses Android's Accessibility Service ONLY when you give a voice or text command to tap buttons, scroll pages, swipe Reels/Shorts, or navigate Back/Home hands-free.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "• Never reads passwords, PINs, or OTP fields.\n• Never tracks or transmits screen data in the background.\n• Say \"Stop\" or \"Ruk jao\" anytime, or turn it off in Android Accessibility Settings.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "Next screen: Downloaded Apps → Electron AI Touch & Scroll → ON.",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = ElectricCyan
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onOpenSettings,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ElectricCyan,
+                    contentColor = ElectricInk
+                ),
+                modifier = Modifier.testTag("confirm_open_accessibility_settings_button")
+            ) {
+                Text("Open Settings")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("dismiss_accessibility_disclosure_button")
+            ) {
+                Text("Not Now", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    )
 }

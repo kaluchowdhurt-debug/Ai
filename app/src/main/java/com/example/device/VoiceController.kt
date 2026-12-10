@@ -85,6 +85,7 @@ class VoiceController(
     private val bargeInRunning = AtomicBoolean(false)
     private var bargeInThread: Thread? = null
     private var lastSilentTimeoutAtMs = 0L
+    private var consecutiveFalseWakes = 0
 
     @Volatile
     private var continuousListeningActive = false
@@ -134,7 +135,7 @@ class VoiceController(
         }
     }
 
-    private fun suppressRecognizerBeepBriefly(durationMs: Long = 520L) {
+    private fun suppressRecognizerBeepBriefly(durationMs: Long = 1800L) {
         val am = audioManager ?: return
         if (_state.value.isSpeakingGreeting || _state.value.speakingMessageId != null) return
 
@@ -170,6 +171,15 @@ class VoiceController(
         }
         unmuteBeepRunnable = restore
         mainHandler.postDelayed(restore, durationMs)
+    }
+
+    private fun scheduleBeepRestoreAfterReady(delayMs: Long = 380L) {
+        unmuteBeepRunnable?.let { mainHandler.removeCallbacks(it) }
+        val restore = Runnable {
+            restoreAllMutedStreamsImmediately()
+        }
+        unmuteBeepRunnable = restore
+        mainHandler.postDelayed(restore, delayMs)
     }
 
     private fun restoreAllMutedStreamsImmediately() {
@@ -333,13 +343,18 @@ class VoiceController(
                     }
 
                     var sumSq = 0.0
+                    var zeroCrossings = 0
                     for (i in 0 until read) {
                         val s = pcm[i].toDouble()
                         sumSq += s * s
+                        if (i > 0 && ((pcm[i] >= 0 && pcm[i - 1] < 0) || (pcm[i] < 0 && pcm[i - 1] >= 0))) {
+                            zeroCrossings++
+                        }
                     }
                     val rms = sqrt(sumSq / read)
+                    val zcr = zeroCrossings.toDouble() / read.toDouble()
 
-                    if (calibratedFrames < 8) {
+                    if (calibratedFrames < 10) {
                         noiseFloor = if (calibratedFrames == 0) rms else (noiseFloor * 0.72 + rms * 0.28)
                         calibratedFrames++
                         continue
@@ -350,18 +365,26 @@ class VoiceController(
                         _state.value = _state.value.copy(audioLevel = subtleLevel)
                     }
 
-                    // Strict human-voice gate so fan/room noise never falsely fires SpeechRecognizer beeps
-                    val threshold = maxOf(560.0, noiseFloor * 2.75).coerceAtMost(3200.0)
+                    // Strict human-voice gate (energy + speech-band ZCR + media-aware margin + adaptive false-wake cooldown)
+                    // Prevents repeated background mic wake/beep loops from fans, taps, or video audio
+                    val mediaFactor = if (audioManager?.isMusicActive == true) 1.45 else 1.0
+                    val threshold = (maxOf(720.0, noiseFloor * 3.1) * mediaFactor).coerceAtMost(4200.0)
+                    val cooldownMs = when {
+                        consecutiveFalseWakes <= 0 -> 1800L
+                        consecutiveFalseWakes == 1 -> 4200L
+                        else -> 7500L
+                    }
                     val sinceTimeout = System.currentTimeMillis() - lastSilentTimeoutAtMs
-                    if (rms > threshold && sinceTimeout > 1400L) {
+                    val looksLikeHumanVoice = rms > threshold && zcr in 0.022..0.34
+                    if (looksLikeHumanVoice && sinceTimeout > cooldownMs) {
                         speechStreak++
-                        if (speechStreak >= 5) {
+                        if (speechStreak >= 8) {
                             speechDetected = true
                             break
                         }
                     } else {
                         speechStreak = (speechStreak - 1).coerceAtLeast(0)
-                        noiseFloor = (noiseFloor * 0.94 + rms * 0.06).coerceIn(130.0, 1600.0)
+                        noiseFloor = (noiseFloor * 0.94 + rms * 0.06).coerceIn(140.0, 1800.0)
                     }
                 }
             } catch (_: Exception) {
@@ -899,13 +922,15 @@ class VoiceController(
             stopSpeakingInternal(manual = false)
         }
         stopListeningInternal()
-        suppressRecognizerBeepBriefly()
+        suppressRecognizerBeepBriefly(durationMs = 2000L)
 
         var submittedResult = false
         val recognizer = SpeechRecognizer.createSpeechRecognizer(appContext)
         speechRecognizer = recognizer
         recognizer.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
+                // Keep beep muted briefly past onReadyForSpeech so delayed OEM chimes are swallowed completely
+                scheduleBeepRestoreAfterReady(delayMs = 380L)
                 _state.value = _state.value.copy(
                     isListening = true,
                     isSilentStandby = false,
@@ -924,12 +949,12 @@ class VoiceController(
             override fun onBufferReceived(buffer: ByteArray?) {}
 
             override fun onEndOfSpeech() {
-                suppressRecognizerBeepBriefly(durationMs = 360L)
+                suppressRecognizerBeepBriefly(durationMs = 680L)
                 _state.value = _state.value.copy(isListening = false, audioLevel = 0f)
             }
 
             override fun onError(error: Int) {
-                suppressRecognizerBeepBriefly(durationMs = 360L)
+                suppressRecognizerBeepBriefly(durationMs = 680L)
                 val rescuedPartial = _state.value.partialTranscript.trim()
                 val canRescue = !submittedResult &&
                     rescuedPartial.isNotBlank() &&
@@ -939,6 +964,7 @@ class VoiceController(
 
                 if (canRescue) {
                     submittedResult = true
+                    consecutiveFalseWakes = 0
                     restoreAllMutedStreamsImmediately()
                     _state.value = _state.value.copy(
                         isListening = false,
@@ -951,6 +977,7 @@ class VoiceController(
                 }
 
                 lastSilentTimeoutAtMs = System.currentTimeMillis()
+                consecutiveFalseWakes = (consecutiveFalseWakes + 1).coerceAtMost(4)
                 val canEnterSilentStandby = continuousListeningActive &&
                     !isAgentBusy &&
                     _state.value.handsFreeEnabled &&
@@ -975,7 +1002,8 @@ class VoiceController(
                 )
 
                 if (canEnterSilentStandby) {
-                    scheduleSilentVadStandby(delayMs = 220L)
+                    // Return quietly to 100% silent AudioRecord standby (never stops background active mode!)
+                    scheduleSilentVadStandby(delayMs = 520L)
                 }
             }
 
@@ -995,10 +1023,12 @@ class VoiceController(
                 restoreAllMutedStreamsImmediately()
                 if (best.isNotBlank()) {
                     submittedResult = true
+                    consecutiveFalseWakes = 0
                     onFinalTranscript(best)
                 } else if (continuousListeningActive && !isAgentBusy && _state.value.handsFreeEnabled) {
                     lastSilentTimeoutAtMs = System.currentTimeMillis()
-                    scheduleSilentVadStandby(delayMs = 220L)
+                    consecutiveFalseWakes = (consecutiveFalseWakes + 1).coerceAtMost(4)
+                    scheduleSilentVadStandby(delayMs = 520L)
                 }
             }
 
@@ -1009,6 +1039,7 @@ class VoiceController(
                     ?.trim()
                     .orEmpty()
                 if (partial.isNotBlank()) {
+                    consecutiveFalseWakes = 0
                     _state.value = _state.value.copy(partialTranscript = partial)
                 }
             }
@@ -1027,8 +1058,8 @@ class VoiceController(
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3200L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2400L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 6500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 4500L)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 30000L)
         }
         recognizer.startListening(intent)

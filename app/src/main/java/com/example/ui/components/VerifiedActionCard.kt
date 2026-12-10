@@ -19,6 +19,8 @@ import androidx.compose.material.icons.rounded.Alarm
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudSync
@@ -29,15 +31,20 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Navigation
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Screenshot
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Sms
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Timer
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.Icon
@@ -280,6 +287,14 @@ private fun iconForTool(tool: String): ImageVector = when (tool) {
     "share_text" -> Icons.Rounded.Share
     "speech.listen" -> Icons.Rounded.Mic
     "speech.speak" -> Icons.Rounded.VolumeUp
+    "screen.click", "screen.tap" -> Icons.Rounded.TouchApp
+    "screen.scroll", "screen.swipe" -> Icons.Rounded.SwapVert
+    "screen.navigate" -> Icons.Rounded.Navigation
+    "screen.read" -> Icons.Rounded.Description
+    "screen.share_start", "screen.share" -> Icons.Rounded.CastConnected
+    "screen.share_stop" -> Icons.Rounded.Cast
+    "screen.capture" -> Icons.Rounded.Screenshot
+    "keyboard.type" -> Icons.Rounded.Keyboard
     else -> Icons.Rounded.Bolt
 }
 
@@ -306,8 +321,16 @@ private fun summarizeActionParams(action: AgentToolAction): String {
         "files.write", "files.read", "files.open", "files.search" -> (p["path"] ?: p["filename"] ?: p["query"]).orEmpty()
         "set_alarm" -> "${p["hour"] ?: "07"}:${(p["minute"] ?: "00").padStart(2, '0')}"
         "set_timer" -> p["seconds"]?.let { "${it}s" } ?: p["minutes"]?.let { "${it} min" }.orEmpty()
-        "clipboard.copy", "copy_text", "clipboard", "share_text", "speech.speak" ->
+        "clipboard.copy", "copy_text", "clipboard", "share_text", "speech.speak", "keyboard.type" ->
             (p["text"] ?: p["content"] ?: p["message"]).orEmpty()
+        "screen.click", "screen.tap" -> p["target"] ?: p["text"] ?: "Screen (${p["x_percent"] ?: p["x"] ?: "50"}, ${p["y_percent"] ?: p["y"] ?: "50"})"
+        "screen.scroll" -> "Scroll ${p["direction"] ?: "down"}"
+        "screen.swipe" -> "Swipe ${p["direction"] ?: "up"}"
+        "screen.navigate" -> "Press ${p["action"] ?: "back"}"
+        "screen.read" -> "Read visible screen labels"
+        "screen.share_start", "screen.share" -> "Start Live Screen Share"
+        "screen.share_stop" -> "Stop Live Screen Share"
+        "screen.capture" -> "Capture live shared screen"
         else -> p.values.firstOrNull().orEmpty()
     }
 }

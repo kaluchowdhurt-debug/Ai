@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -11,6 +12,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -75,10 +77,13 @@ import com.example.R
 import com.example.device.CameraCaptureHelper
 import com.example.device.ElectronBackgroundService
 import com.example.device.ElectronLiveWallpaperService
+import com.example.device.ElectronScreenShareService
+import com.example.device.ElectronTouchAccessibilityService
 import com.example.device.FrontCameraSnapshotHelper
 import com.example.device.VoiceCommandParser
 import com.example.device.VoiceController
 import com.example.device.VoiceUiCommand
+import com.example.ui.components.AccessibilityTouchDisclosureDialog
 import com.example.ui.components.AlwaysOnPermissionsSheet
 import com.example.ui.components.ElectronLaunchIntro
 import com.example.ui.components.SpinningElectron3DLogo
@@ -89,6 +94,7 @@ import com.example.ui.screens.WorkspaceSidebarContent
 import com.example.ui.theme.AgentEmerald
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.MonoBadgeStyle
+import com.example.ui.theme.StudioCoral
 import com.example.ui.theme.StudioHairline
 import com.example.ui.theme.StudioObsidian
 import kotlinx.coroutines.launch
@@ -122,6 +128,8 @@ fun ElectronStudioApp(
     val faceVerified by viewModel.faceVerified.collectAsStateWithLifecycle()
     val isPreparingGreeting by viewModel.isPreparingGreeting.collectAsState()
     val isBackgroundActive by ElectronBackgroundService.isRunning.collectAsState()
+    val isScreenShareActive by ElectronScreenShareService.isSharing.collectAsState()
+    val isAccessibilityServiceConnected by ElectronTouchAccessibilityService.isConnected.collectAsState()
     val actionResultsByMessageId by viewModel.actionResultsByMessageId.collectAsState()
 
     val latestHonorific by rememberUpdatedState(currentHonorific)
@@ -135,6 +143,10 @@ fun ElectronStudioApp(
 
     var showWorkflowPicker by remember { mutableStateOf(false) }
     var showPermissionsHub by remember { mutableStateOf(false) }
+    var showAccessibilityDisclosure by remember { mutableStateOf(false) }
+    var hasAccessibilityEnabled by remember {
+        mutableStateOf(ElectronTouchAccessibilityService.isEnabled(context))
+    }
     var showLaunchIntro by rememberSaveable { mutableStateOf(true) }
     var isAppInForeground by remember { mutableStateOf(false) }
     var skipNextReturnGreeting by remember { mutableStateOf(false) }
@@ -339,11 +351,85 @@ fun ElectronStudioApp(
         }
     }
 
+    var pendingScreenShareVoiceConfirm by remember { mutableStateOf(false) }
+    val screenShareConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val voiceConfirm = pendingScreenShareVoiceConfirm
+        pendingScreenShareVoiceConfirm = false
+        val resultData = result.data
+        if (result.resultCode == Activity.RESULT_OK && resultData != null) {
+            val started = ElectronScreenShareService.startWithPermission(
+                context = context,
+                resultCode = result.resultCode,
+                data = resultData
+            )
+            if (started) {
+                if (voiceConfirm) {
+                    voiceControllerRef?.speakQuickConfirmation(
+                        "Ji $latestHonorific, screen share active ho gaya hai. Ab aap kuch bhi puch sakte hain, main aapki live screen dekh kar jawab doongi."
+                    )
+                } else {
+                    scope.launch { snackbarHostState.showSnackbar("Live Screen Share ON") }
+                }
+            } else {
+                scope.launch { snackbarHostState.showSnackbar("Screen Share start nahi ho saka.") }
+            }
+        } else {
+            if (voiceConfirm) {
+                voiceControllerRef?.speakQuickConfirmation(
+                    "$latestHonorific, screen share cancel ho gaya hai."
+                )
+            } else {
+                scope.launch { snackbarHostState.showSnackbar("Screen Share cancelled") }
+            }
+        }
+    }
+
+    val startScreenShare: (Boolean) -> Unit = { confirmByVoice ->
+        if (ElectronScreenShareService.isSharing.value) {
+            if (confirmByVoice) {
+                voiceControllerRef?.speakQuickConfirmation(
+                    "Ji $latestHonorific, screen share pehle se active hai."
+                )
+            } else {
+                scope.launch { snackbarHostState.showSnackbar("Live Screen Share is already ON") }
+            }
+        } else {
+            val consentIntent = ElectronScreenShareService.createConsentIntent(context)
+            if (consentIntent != null) {
+                skipNextReturnGreeting = true
+                pendingScreenShareVoiceConfirm = confirmByVoice
+                screenShareConsentLauncher.launch(consentIntent)
+            } else {
+                scope.launch { snackbarHostState.showSnackbar("Screen Share not supported on this device.") }
+            }
+        }
+    }
+
+    val stopScreenShare: (Boolean) -> Unit = { confirmByVoice ->
+        val wasSharing = ElectronScreenShareService.isSharing.value
+        ElectronScreenShareService.stop(context)
+        if (confirmByVoice) {
+            voiceControllerRef?.speakQuickConfirmation(
+                if (wasSharing) {
+                    "Ji $latestHonorific, screen share band kar diya hai."
+                } else {
+                    "Ji $latestHonorific, screen share pehle se band hai."
+                }
+            )
+        } else {
+            scope.launch { snackbarHostState.showSnackbar("Live Screen Share OFF") }
+        }
+    }
+
     val latestLaunchPhotoPicker by rememberUpdatedState(launchPhotoPicker)
     val latestLaunchFilePicker by rememberUpdatedState(launchFilePicker)
     val latestLaunchCamera by rememberUpdatedState(launchCamera)
     val latestEnableBackgroundMode by rememberUpdatedState(enableBackgroundMode)
     val latestDisableBackgroundMode by rememberUpdatedState(disableBackgroundMode)
+    val latestStartScreenShare by rememberUpdatedState(startScreenShare)
+    val latestStopScreenShare by rememberUpdatedState(stopScreenShare)
 
     val voiceController = remember(context) {
         VoiceController(
@@ -394,6 +480,14 @@ fun ElectronStudioApp(
                         latestDisableBackgroundMode(true)
                     }
 
+                    VoiceUiCommand.StartScreenShare -> {
+                        latestStartScreenShare(true)
+                    }
+
+                    VoiceUiCommand.StopScreenShare -> {
+                        latestStopScreenShare(true)
+                    }
+
                     VoiceUiCommand.StopSpeakingOnly -> {
                         voiceControllerRef?.stopSpeaking()
                         viewModel.cancelActiveResponse()
@@ -414,6 +508,66 @@ fun ElectronStudioApp(
                         voiceControllerRef?.speakQuickConfirmation(
                             "Ji $latestHonorific, All-Time Active aur permission setup open kar diya hai."
                         )
+                    }
+
+                    is VoiceUiCommand.ScreenScroll -> {
+                        scope.launch {
+                            if (!ElectronTouchAccessibilityService.isConnected.value) {
+                                showAccessibilityDisclosure = true
+                                voiceControllerRef?.speakQuickConfirmation(
+                                    "$latestHonorific, screen scroll ke liye Electron AI Touch and Scroll Accessibility ON kijiye."
+                                )
+                            } else {
+                                val (ok, detail) = ElectronTouchAccessibilityService.scroll(command.direction)
+                                if (!ok) snackbarHostState.showSnackbar(detail)
+                            }
+                        }
+                    }
+
+                    is VoiceUiCommand.ScreenSwipe -> {
+                        scope.launch {
+                            if (!ElectronTouchAccessibilityService.isConnected.value) {
+                                showAccessibilityDisclosure = true
+                                voiceControllerRef?.speakQuickConfirmation(
+                                    "$latestHonorific, screen swipe ke liye Electron AI Touch and Scroll Accessibility ON kijiye."
+                                )
+                            } else {
+                                val (ok, detail) = ElectronTouchAccessibilityService.swipe(command.direction)
+                                if (!ok) snackbarHostState.showSnackbar(detail)
+                            }
+                        }
+                    }
+
+                    is VoiceUiCommand.ScreenTap -> {
+                        scope.launch {
+                            if (!ElectronTouchAccessibilityService.isConnected.value) {
+                                showAccessibilityDisclosure = true
+                                voiceControllerRef?.speakQuickConfirmation(
+                                    "$latestHonorific, screen touch ke liye Electron AI Touch and Scroll Accessibility ON kijiye."
+                                )
+                            } else {
+                                val (ok, detail) = if (command.targetText.isNullOrBlank()) {
+                                    ElectronTouchAccessibilityService.tapAt(50f, 50f, isPercent = true)
+                                } else {
+                                    ElectronTouchAccessibilityService.tapByText(command.targetText)
+                                }
+                                if (!ok) snackbarHostState.showSnackbar(detail)
+                            }
+                        }
+                    }
+
+                    is VoiceUiCommand.ScreenNavigate -> {
+                        scope.launch {
+                            if (!ElectronTouchAccessibilityService.isConnected.value) {
+                                showAccessibilityDisclosure = true
+                                voiceControllerRef?.speakQuickConfirmation(
+                                    "$latestHonorific, hands-free navigation ke liye Electron AI Touch and Scroll Accessibility ON kijiye."
+                                )
+                            } else {
+                                val (ok, detail) = ElectronTouchAccessibilityService.performNavigation(command.action)
+                                if (!ok) snackbarHostState.showSnackbar(detail)
+                            }
+                        }
                     }
 
                     is VoiceUiCommand.LiveLookAndAnswer -> {
@@ -445,19 +599,20 @@ fun ElectronStudioApp(
         pendingGreeting != null ||
         voiceState.isSpeakingGreeting
 
-    // Keep Electron silently awake & listening in foreground OR whenever Background Active mode is ON
+    // Keep Electron silently awake & listening continuously whenever Background Active
+    // or Live Screen Share is ON (across tabs and apps), or while on the Chat screen in foreground.
     LaunchedEffect(
         isAppInForeground,
         isBackgroundActive,
+        isScreenShareActive,
         hasAudioPermission,
         activeSection,
         isAgentBusy,
         voiceState.handsFreeEnabled
     ) {
-        val shouldListenContinuously = (isAppInForeground || isBackgroundActive) &&
-            hasAudioPermission &&
-            activeSection == WorkspaceSection.CHAT &&
-            voiceState.handsFreeEnabled
+        val shouldListenContinuously = hasAudioPermission &&
+            voiceState.handsFreeEnabled &&
+            (isBackgroundActive || isScreenShareActive || (isAppInForeground && activeSection == WorkspaceSection.CHAT))
         voiceController.setContinuousListeningMode(
             active = shouldListenContinuously,
             agentBusy = isAgentBusy
@@ -503,6 +658,7 @@ fun ElectronStudioApp(
                             context,
                             Manifest.permission.POST_NOTIFICATIONS
                         ) == PackageManager.PERMISSION_GRANTED
+                    hasAccessibilityEnabled = ElectronTouchAccessibilityService.isEnabled(context)
 
                     if (skipNextReturnGreeting) {
                         skipNextReturnGreeting = false
@@ -520,7 +676,7 @@ fun ElectronStudioApp(
 
                 Lifecycle.Event.ON_STOP -> {
                     isAppInForeground = false
-                    if (!ElectronBackgroundService.isRunning.value) {
+                    if (!ElectronBackgroundService.isRunning.value && !ElectronScreenShareService.isSharing.value) {
                         voiceController.setContinuousListeningMode(active = false, agentBusy = false)
                     }
                 }
@@ -557,6 +713,9 @@ fun ElectronStudioApp(
                 is WorkspaceEvent.OpenFilePicker -> latestLaunchFilePicker()
                 is WorkspaceEvent.TriggerVoiceListen -> voiceController.triggerManualListen()
                 is WorkspaceEvent.SpeakQuick -> voiceController.speakQuickConfirmation(event.text)
+                is WorkspaceEvent.RequestAccessibilitySetup -> showAccessibilityDisclosure = true
+                is WorkspaceEvent.StartScreenShare -> latestStartScreenShare(false)
+                is WorkspaceEvent.StopScreenShare -> latestStopScreenShare(false)
             }
         }
     }
@@ -642,9 +801,11 @@ fun ElectronStudioApp(
                     title = headerTitle,
                     honorificBadge = if (faceVerified) currentHonorific.uppercase() else null,
                     isBackgroundActive = isBackgroundActive,
+                    isScreenShareActive = isScreenShareActive,
                     showMenuButton = isCompact,
                     isChatSection = activeSection == WorkspaceSection.CHAT,
                     onOpenSidebar = { scope.launch { drawerState.open() } },
+                    onStopScreenShare = { stopScreenShare(false) },
                     onOpenPermissionsHub = { showPermissionsHub = true },
                     onNewSession = { viewModel.startNewSession() }
                 )
@@ -771,7 +932,9 @@ fun ElectronStudioApp(
                 hasMicPermission = hasAudioPermission,
                 hasCameraPermission = hasCameraPermission,
                 hasNotificationPermission = hasNotificationPermission,
+                hasAccessibilityTouchEnabled = isAccessibilityServiceConnected || hasAccessibilityEnabled,
                 isBackgroundActive = isBackgroundActive,
+                isScreenShareActive = isScreenShareActive,
                 onRequestMic = {
                     skipNextReturnGreeting = true
                     singleMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -787,8 +950,16 @@ fun ElectronStudioApp(
                         notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                     }
                 },
+                onRequestAccessibilityTouch = {
+                    showPermissionsHub = false
+                    showAccessibilityDisclosure = true
+                },
                 onToggleBackgroundActive = {
                     if (isBackgroundActive) disableBackgroundMode(false) else enableBackgroundMode(false)
+                },
+                onToggleScreenShare = {
+                    showPermissionsHub = false
+                    if (isScreenShareActive) stopScreenShare(false) else startScreenShare(false)
                 },
                 onOpenAppBatterySettings = {
                     skipNextReturnGreeting = true
@@ -814,6 +985,22 @@ fun ElectronStudioApp(
             )
         }
 
+        if (showAccessibilityDisclosure) {
+            AccessibilityTouchDisclosureDialog(
+                onOpenSettings = {
+                    skipNextReturnGreeting = true
+                    showAccessibilityDisclosure = false
+                    val opened = ElectronTouchAccessibilityService.openAccessibilitySettings(context)
+                    if (!opened) {
+                        scope.launch {
+                            snackbarHostState.showSnackbar("Open Android Settings → Accessibility → Electron AI Touch & Scroll")
+                        }
+                    }
+                },
+                onDismiss = { showAccessibilityDisclosure = false }
+            )
+        }
+
         if (showLaunchIntro) {
             ElectronLaunchIntro(
                 onFinished = { showLaunchIntro = false },
@@ -828,9 +1015,11 @@ private fun StudioTopChromeBar(
     title: String,
     honorificBadge: String?,
     isBackgroundActive: Boolean,
+    isScreenShareActive: Boolean,
     showMenuButton: Boolean,
     isChatSection: Boolean,
     onOpenSidebar: () -> Unit,
+    onStopScreenShare: () -> Unit,
     onOpenPermissionsHub: () -> Unit,
     onNewSession: () -> Unit
 ) {
@@ -880,7 +1069,24 @@ private fun StudioTopChromeBar(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                if (isBackgroundActive) {
+                if (isScreenShareActive) {
+                    Spacer(Modifier.width(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = StudioCoral.copy(alpha = 0.20f),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(onClick = onStopScreenShare)
+                            .testTag("topbar_screen_share_live_pill")
+                    ) {
+                        Text(
+                            text = "SCREEN LIVE",
+                            style = MonoBadgeStyle,
+                            color = StudioCoral,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                } else if (isBackgroundActive) {
                     Spacer(Modifier.width(8.dp))
                     Surface(
                         shape = RoundedCornerShape(6.dp),
@@ -919,7 +1125,11 @@ private fun StudioTopChromeBar(
                     Icon(
                         imageVector = Icons.Rounded.Tune,
                         contentDescription = "All-Time Active & Permissions",
-                        tint = if (isBackgroundActive) AgentEmerald else MaterialTheme.colorScheme.onSurfaceVariant
+                        tint = when {
+                            isScreenShareActive -> ElectricCyan
+                            isBackgroundActive -> AgentEmerald
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                     )
                 }
                 if (isChatSection) {

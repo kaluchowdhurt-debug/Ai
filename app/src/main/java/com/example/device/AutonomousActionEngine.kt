@@ -51,6 +51,9 @@ interface JarvisHostCallbacks {
     fun onRequestSpeechListen()
     fun onRequestSpeechSpeak(text: String)
     fun onSuppressNextReturnGreeting()
+    fun onRequestAccessibilitySetup()
+    fun onRequestStartScreenShare()
+    fun onRequestStopScreenShare()
 }
 
 /**
@@ -99,7 +102,9 @@ object AutonomousActionEngine {
             "copy_text", "clipboard", "clipboard.copy", "clipboard.paste",
             "volume.adjust", "files.write", "files.read", "api.request",
             "speech.listen", "speech.speak", "app.close",
-            "screen.capture", "screen.read", "screen.click", "screen.swipe", "screen.scroll",
+            "screen.capture", "screen.read", "screen.click", "screen.tap",
+            "screen.swipe", "screen.scroll", "screen.navigate",
+            "screen.share_stop",
             "keyboard.type", "keyboard.press", "keyboard.shortcut" -> false
             else -> true
         }
@@ -171,13 +176,21 @@ object AutonomousActionEngine {
                 }
             }
 
-            // Cross-app Screen & Keyboard Automation — Honest OS Security Boundary
-            "screen.capture", "screen.read", "screen.click", "screen.swipe", "screen.scroll",
-            "keyboard.type", "keyboard.press", "keyboard.shortcut" -> ToolExecutionResult(
+            // Hands-Free Accessibility Screen Touch, Scroll, Swipe, Read, Type, Navigation & Live Screen Share
+            "screen.click", "screen.tap" -> executeScreenTap(action, callbacks)
+            "screen.scroll" -> executeScreenScroll(action, callbacks)
+            "screen.swipe" -> executeScreenSwipe(action, callbacks)
+            "screen.read" -> executeScreenRead(action, callbacks)
+            "screen.navigate" -> executeScreenNavigate(action, callbacks)
+            "screen.share_start", "screen.share" -> executeStartScreenShare(action, callbacks)
+            "screen.share_stop" -> executeStopScreenShare(action, callbacks)
+            "screen.capture" -> executeScreenCapture(action, callbacks)
+            "keyboard.type" -> executeKeyboardType(action, callbacks)
+            "keyboard.press", "keyboard.shortcut" -> ToolExecutionResult(
                 tool = action.tool,
                 label = action.label,
                 status = ToolExecutionStatus.TOOL_NOT_AVAILABLE,
-                detail = "Tool '${action.tool}' requires OS-level cross-app automation restricted by Android & Google Play security policy. Use live camera vision or upload a screenshot instead."
+                detail = "Tool '${action.tool}' is not available on standard Android."
             )
 
             else -> ToolExecutionResult(
@@ -185,6 +198,206 @@ object AutonomousActionEngine {
                 label = action.label,
                 status = ToolExecutionStatus.TOOL_NOT_AVAILABLE,
                 detail = "Tool '${action.tool}' is not registered on this Android device."
+            )
+        }
+    }
+
+    private fun accessibilityRequiredResult(
+        action: AgentToolAction,
+        callbacks: JarvisHostCallbacks?
+    ): ToolExecutionResult {
+        callbacks?.onRequestAccessibilitySetup()
+        return ToolExecutionResult(
+            tool = action.tool,
+            label = action.label,
+            status = ToolExecutionStatus.PERMISSION_REQUIRED,
+            detail = "Enable 'Electron AI Touch & Scroll' in Android Accessibility Settings to allow screen tap and scroll."
+        )
+    }
+
+    private suspend fun executeScreenTap(
+        action: AgentToolAction,
+        callbacks: JarvisHostCallbacks?
+    ): ToolExecutionResult {
+        if (!ElectronTouchAccessibilityService.isConnected.value) {
+            return accessibilityRequiredResult(action, callbacks)
+        }
+        val targetText = (action.params["target"] ?: action.params["text"] ?: action.params["label_text"] ?: "").trim()
+        val (ok, detail) = if (targetText.isNotBlank()) {
+            ElectronTouchAccessibilityService.tapByText(targetText)
+        } else {
+            val xp = action.params["x_percent"]?.toFloatOrNull()
+            val yp = action.params["y_percent"]?.toFloatOrNull()
+            if (xp != null && yp != null) {
+                ElectronTouchAccessibilityService.tapAt(xp, yp, isPercent = true)
+            } else {
+                val x = action.params["x"]?.toFloatOrNull()
+                val y = action.params["y"]?.toFloatOrNull()
+                if (x != null && y != null) {
+                    ElectronTouchAccessibilityService.tapAt(x, y, isPercent = false)
+                } else {
+                    ElectronTouchAccessibilityService.tapAt(50f, 50f, isPercent = true)
+                }
+            }
+        }
+        return ToolExecutionResult(
+            tool = action.tool,
+            label = action.label,
+            status = if (ok) ToolExecutionStatus.COMPLETED else ToolExecutionStatus.FAILED,
+            detail = detail
+        )
+    }
+
+    private suspend fun executeScreenScroll(
+        action: AgentToolAction,
+        callbacks: JarvisHostCallbacks?
+    ): ToolExecutionResult {
+        if (!ElectronTouchAccessibilityService.isConnected.value) {
+            return accessibilityRequiredResult(action, callbacks)
+        }
+        val direction = (action.params["direction"] ?: "down").trim()
+        val count = (action.params["count"] ?: action.params["times"] ?: "1").toIntOrNull() ?: 1
+        val (ok, detail) = ElectronTouchAccessibilityService.scroll(direction = direction, repeatCount = count)
+        return ToolExecutionResult(
+            tool = action.tool,
+            label = action.label,
+            status = if (ok) ToolExecutionStatus.COMPLETED else ToolExecutionStatus.FAILED,
+            detail = detail
+        )
+    }
+
+    private suspend fun executeScreenSwipe(
+        action: AgentToolAction,
+        callbacks: JarvisHostCallbacks?
+    ): ToolExecutionResult {
+        if (!ElectronTouchAccessibilityService.isConnected.value) {
+            return accessibilityRequiredResult(action, callbacks)
+        }
+        val direction = (action.params["direction"] ?: "up").trim()
+        val (ok, detail) = ElectronTouchAccessibilityService.swipe(direction = direction)
+        return ToolExecutionResult(
+            tool = action.tool,
+            label = action.label,
+            status = if (ok) ToolExecutionStatus.COMPLETED else ToolExecutionStatus.FAILED,
+            detail = detail
+        )
+    }
+
+    private suspend fun executeScreenRead(
+        action: AgentToolAction,
+        callbacks: JarvisHostCallbacks?
+    ): ToolExecutionResult {
+        if (!ElectronTouchAccessibilityService.isConnected.value) {
+            return accessibilityRequiredResult(action, callbacks)
+        }
+        val (ok, content) = ElectronTouchAccessibilityService.readVisibleScreenSummary()
+        return ToolExecutionResult(
+            tool = action.tool,
+            label = action.label,
+            status = if (ok) ToolExecutionStatus.COMPLETED else ToolExecutionStatus.FAILED,
+            detail = if (ok) "Read visible screen elements" else content,
+            outputPayload = if (ok) content else null
+        )
+    }
+
+    private suspend fun executeScreenNavigate(
+        action: AgentToolAction,
+        callbacks: JarvisHostCallbacks?
+    ): ToolExecutionResult {
+        if (!ElectronTouchAccessibilityService.isConnected.value) {
+            return accessibilityRequiredResult(action, callbacks)
+        }
+        val nav = (action.params["action"] ?: action.params["target"] ?: "back").trim()
+        val (ok, detail) = ElectronTouchAccessibilityService.performNavigation(nav)
+        return ToolExecutionResult(
+            tool = action.tool,
+            label = action.label,
+            status = if (ok) ToolExecutionStatus.COMPLETED else ToolExecutionStatus.FAILED,
+            detail = detail
+        )
+    }
+
+    private suspend fun executeKeyboardType(
+        action: AgentToolAction,
+        callbacks: JarvisHostCallbacks?
+    ): ToolExecutionResult {
+        if (!ElectronTouchAccessibilityService.isConnected.value) {
+            return accessibilityRequiredResult(action, callbacks)
+        }
+        val text = (action.params["text"] ?: action.params["content"] ?: "").trim()
+        val (ok, detail) = ElectronTouchAccessibilityService.typeIntoFocusedField(text)
+        return ToolExecutionResult(
+            tool = action.tool,
+            label = action.label,
+            status = if (ok) ToolExecutionStatus.COMPLETED else ToolExecutionStatus.FAILED,
+            detail = detail
+        )
+    }
+
+    private fun executeStartScreenShare(
+        action: AgentToolAction,
+        callbacks: JarvisHostCallbacks?
+    ): ToolExecutionResult {
+        if (ElectronScreenShareService.isSharing.value) {
+            return ToolExecutionResult(
+                tool = action.tool,
+                label = action.label,
+                status = ToolExecutionStatus.COMPLETED,
+                detail = "Live Screen Share is already active."
+            )
+        }
+        callbacks?.onRequestStartScreenShare()
+        return ToolExecutionResult(
+            tool = action.tool,
+            label = action.label,
+            status = ToolExecutionStatus.CONFIRMATION_REQUIRED,
+            detail = "Opened Android Screen Share permission prompt — tap Start now."
+        )
+    }
+
+    private fun executeStopScreenShare(
+        action: AgentToolAction,
+        callbacks: JarvisHostCallbacks?
+    ): ToolExecutionResult {
+        callbacks?.onRequestStopScreenShare()
+        return ToolExecutionResult(
+            tool = action.tool,
+            label = action.label,
+            status = ToolExecutionStatus.COMPLETED,
+            detail = "Live Screen Share stopped."
+        )
+    }
+
+    private fun executeScreenCapture(
+        action: AgentToolAction,
+        callbacks: JarvisHostCallbacks?
+    ): ToolExecutionResult {
+        if (!ElectronScreenShareService.isSharing.value) {
+            callbacks?.onRequestStartScreenShare()
+            return ToolExecutionResult(
+                tool = action.tool,
+                label = action.label,
+                status = ToolExecutionStatus.PERMISSION_REQUIRED,
+                detail = "Enable Live Screen Share first so Electron can view your screen."
+            )
+        }
+        val frame = ElectronScreenShareService.captureCurrentScreenBitmap()
+        return if (frame != null) {
+            val w = frame.width
+            val h = frame.height
+            frame.recycle()
+            ToolExecutionResult(
+                tool = action.tool,
+                label = action.label,
+                status = ToolExecutionStatus.COMPLETED,
+                detail = "Live screen frame captured (${w}x${h}) for analysis."
+            )
+        } else {
+            ToolExecutionResult(
+                tool = action.tool,
+                label = action.label,
+                status = ToolExecutionStatus.FAILED,
+                detail = "Screen Share is active but no screen frame arrived yet."
             )
         }
     }
@@ -849,6 +1062,15 @@ object AutonomousActionEngine {
         "share_text" -> "Share Content"
         "speech.listen" -> "Start Listening"
         "speech.speak" -> "Speak Aloud"
+        "screen.click", "screen.tap" -> "Touch Screen"
+        "screen.scroll" -> "Scroll Screen"
+        "screen.swipe" -> "Swipe Screen"
+        "screen.read" -> "Read Screen Labels"
+        "screen.navigate" -> "System Navigation"
+        "screen.share_start", "screen.share" -> "Start Screen Share"
+        "screen.share_stop" -> "Stop Screen Share"
+        "screen.capture" -> "Capture Live Screen"
+        "keyboard.type" -> "Type Text"
         else -> "Execute Action"
     }
 }

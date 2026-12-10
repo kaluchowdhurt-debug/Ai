@@ -9,9 +9,15 @@ sealed interface VoiceUiCommand {
     data object HideActiveDock : VoiceUiCommand
     data object EnableBackgroundMode : VoiceUiCommand
     data object DisableBackgroundMode : VoiceUiCommand
+    data object StartScreenShare : VoiceUiCommand
+    data object StopScreenShare : VoiceUiCommand
     data object StopSpeakingOnly : VoiceUiCommand
     data object SetLiveWallpaper : VoiceUiCommand
     data object OpenPermissionsHub : VoiceUiCommand
+    data class ScreenScroll(val direction: String) : VoiceUiCommand
+    data class ScreenSwipe(val direction: String) : VoiceUiCommand
+    data class ScreenTap(val targetText: String?) : VoiceUiCommand
+    data class ScreenNavigate(val action: String) : VoiceUiCommand
     data class LiveLookAndAnswer(val prompt: String) : VoiceUiCommand
 }
 
@@ -36,6 +42,14 @@ object VoiceCommandParser {
         }
         if (matchesEnableBackground(text)) {
             return VoiceUiCommand.EnableBackgroundMode
+        }
+
+        // 1b. Live Screen Share ON / OFF by voice command
+        if (matchesStopScreenShare(text)) {
+            return VoiceUiCommand.StopScreenShare
+        }
+        if (matchesStartScreenShare(text)) {
+            return VoiceUiCommand.StartScreenShare
         }
 
         // 2. 3D Rotating Live Wallpaper on mobile home screen
@@ -83,11 +97,106 @@ object VoiceCommandParser {
             return VoiceUiCommand.OpenWorkflows
         }
 
+        // 8b. Instant Hands-Free Screen Touch / Scroll / Swipe / Navigation (single-step only; multi-step goes to AI)
+        if (!isMultiStepSentence(text)) {
+            parseScreenNavigation(text)?.let { return it }
+            parseScreenScroll(text)?.let { return it }
+            parseScreenSwipe(text)?.let { return it }
+            parseScreenTap(text)?.let { return it }
+        }
+
         // 9. Live visual look-at-me / "main kya kar raha hoon" questions
         if (matchesLiveLookCommand(text)) {
             return VoiceUiCommand.LiveLookAndAnswer(rawTranscript.trim())
         }
 
+        return null
+    }
+
+    private fun isMultiStepSentence(text: String): Boolean {
+        val connectors = listOf(" aur ", " and ", " then ", " phir ", " fir ", " uske baad ", " open ", " khol")
+        return connectors.any { text.contains(it) }
+    }
+
+    private fun parseScreenNavigation(text: String): VoiceUiCommand? {
+        return when {
+            text in setOf("back", "go back", "back jao", "back karo", "piche jao", "peeche jao", "वापस जाओ", "बैक", "পিছনে যাও") ->
+                VoiceUiCommand.ScreenNavigate("back")
+            text in setOf("go home", "home screen", "home jao", "home par jao", "होम जाओ", "হোম স্ক্রিন") ->
+                VoiceUiCommand.ScreenNavigate("home")
+            text in setOf("recent apps", "recents", "recent kholo", "रीसेंट ऐप्स") ->
+                VoiceUiCommand.ScreenNavigate("recents")
+            else -> null
+        }
+    }
+
+    private fun parseScreenScroll(text: String): VoiceUiCommand? {
+        val hasScrollWord = listOf(
+            "scroll", "scrol", "iskrol", "स्क्रॉल", "स्क्रोल", "স্ক্রল", "khiskao", "sarkao"
+        ).any { text.contains(it) }
+        val isShortNudge = text in setOf(
+            "niche karo", "neeche karo", "niche jao", "neeche jao", "aur niche", "thoda niche",
+            "upar karo", "oopar karo", "upar jao", "oopar jao", "aur upar", "thoda upar",
+            "नीचे करो", "ऊपर करो", "নিচে যাও", "উপরে যাও"
+        )
+        if (!hasScrollWord && !isShortNudge) return null
+
+        val direction = when {
+            listOf("up", "upar", "oopar", "top", "ऊपर", "উপরে").any { text.contains(it) } -> "up"
+            listOf("left", "baye", "बाएं", "বামে").any { text.contains(it) } -> "left"
+            listOf("right", "daye", "दाएं", "ডানে").any { text.contains(it) } -> "right"
+            else -> "down"
+        }
+        return VoiceUiCommand.ScreenScroll(direction)
+    }
+
+    private fun parseScreenSwipe(text: String): VoiceUiCommand? {
+        if (text in setOf("next reel", "next video", "agla video", "agla reel", "अगला वीडियो", "পরের ভিডিও")) {
+            return VoiceUiCommand.ScreenSwipe("up")
+        }
+        if (text in setOf("previous reel", "previous video", "pichla video", "पिछला वीडियो", "আগের ভিডিও")) {
+            return VoiceUiCommand.ScreenSwipe("down")
+        }
+        val hasSwipeWord = listOf("swipe", "svipe", "स्वाइप", "সোয়াপ", "সোয়াইপ").any { text.contains(it) }
+        if (!hasSwipeWord) return null
+
+        val direction = when {
+            listOf("down", "niche", "neeche", "नीचे", "নিচে").any { text.contains(it) } -> "down"
+            listOf("left", "baye", "बाएं", "বামে").any { text.contains(it) } -> "left"
+            listOf("right", "daye", "दाएं", "ডানে").any { text.contains(it) } -> "right"
+            else -> "up"
+        }
+        return VoiceUiCommand.ScreenSwipe(direction)
+    }
+
+    private fun parseScreenTap(text: String): VoiceUiCommand? {
+        val centerPhrases = setOf(
+            "screen touch karo", "screen par touch karo", "screen tap karo", "screen click karo",
+            "touch screen", "tap screen", "tap center", "beech mein touch karo", "beech me touch karo",
+            "स्क्रीन टच करो", "स्क्रीन पर टच करो", "স্ক্রিন টাচ করো"
+        )
+        if (text in centerPhrases) return VoiceUiCommand.ScreenTap(null)
+
+        // Match English "tap <target>" / "click <target>" / "touch <target>"
+        val englishMatch = Regex("^(?:tap|click|touch|press)\\s+(?:on\\s+)?(.+)$").find(text)
+        if (englishMatch != null) {
+            val target = englishMatch.groupValues[1].trim()
+            if (target.isNotBlank() && target !in setOf("photo", "pic", "picture", "camera", "screen")) {
+                return VoiceUiCommand.ScreenTap(target)
+            }
+        }
+
+        // Match Hinglish "<target> par click/touch/tap karo" or "<target> pe click karo"
+        val hinglishMatch = Regex("^(.+?)\\s+(?:par|per|pe|ko)\\s+(?:click|touch|tap|dabao|daba do|touch karo|click karo|tap karo)$").find(text)
+        if (hinglishMatch != null) {
+            val target = hinglishMatch.groupValues[1]
+                .removePrefix("screen par ")
+                .removePrefix("screen pe ")
+                .trim()
+            if (target.isNotBlank() && target != "screen") {
+                return VoiceUiCommand.ScreenTap(target)
+            }
+        }
         return null
     }
 
@@ -102,9 +211,29 @@ object VoiceCommandParser {
     }
 
     private fun matchesDisableBackground(text: String): Boolean {
-        val hasBg = listOf("background", "back ground", "बैकग्राउंड", "ব্যাকগ্রাউন্ড").any { text.contains(it) }
-        val hasOff = listOf("off", "band", "stop", "disable", "hata", "close", "बंद", "ऑफ", "বন্ধ").any { text.contains(it) }
-        return hasBg && hasOff
+        val hasBgOrMic = listOf(
+            "background", "back ground", "mic", "mike", "microphone",
+            "बैकग्राउंड", "माइक", "ব্যাকগ্রাউন্ড", "মাইক"
+        ).any { text.contains(it) }
+        val hasOff = listOf(
+            "off", "band", "stop", "disable", "hata", "close", "rok",
+            "बंद", "ऑफ", "বন্ধ"
+        ).any { text.contains(it) }
+        return hasBgOrMic && hasOff
+    }
+
+    private fun matchesStartScreenShare(text: String): Boolean {
+        val hasScreen = listOf("screen", "skreen", "स्क्रीन", "স্ক্রিন").any { text.contains(it) }
+        val hasShare = listOf("share", "sheyar", "cast", "mirror", "शेयर", "শেয়ার").any { text.contains(it) }
+        val hasOff = listOf("off", "band", "stop", "close", "disable", "rok", "बंद", "ऑफ", "বন্ধ").any { text.contains(it) }
+        return hasScreen && hasShare && !hasOff
+    }
+
+    private fun matchesStopScreenShare(text: String): Boolean {
+        val hasScreen = listOf("screen", "skreen", "स्क्रीन", "স্ক্রিন").any { text.contains(it) }
+        val hasShare = listOf("share", "sheyar", "cast", "mirror", "शेयर", "শেয়ার").any { text.contains(it) }
+        val hasOff = listOf("off", "band", "stop", "close", "disable", "rok", "hata", "बंद", "ऑफ", "বন্ধ").any { text.contains(it) }
+        return hasScreen && hasShare && hasOff
     }
 
     private fun matchesSetLiveWallpaper(text: String): Boolean {
