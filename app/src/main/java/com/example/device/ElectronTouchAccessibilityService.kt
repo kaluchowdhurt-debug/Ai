@@ -2,33 +2,52 @@ package com.example.device
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import androidx.core.content.ContextCompat
+import com.example.ai.DeviceAgentRunResult
+import com.example.ai.GeminiDeviceAgent
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import android.os.SystemClock
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
@@ -75,12 +94,30 @@ data class AgentScreenSnapshot(
 class ElectronTouchAccessibilityService : AccessibilityService() {
 
     private var floatingPanel: AccessibilityFloatingPanel? = null
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var activeCommandJob: Job? = null
+
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var pendingUtterance: Pair<String, Boolean>? = null
+
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var speechStartMs = 0L
+    private var isListeningActive = false
+    private var isRecreatingRecognizer = false
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
         _isConnected.value = true
         floatingPanel = AccessibilityFloatingPanel(this)
+        initServiceTts()
+        ensureSpeechRecognizerOnMain(forceRecreate = true)
+        serviceScope.launch(Dispatchers.IO) {
+            InstalledAppCache.warmUpAsync(applicationContext)
+        }
+        InstalledAppCache.registerPackageReceiver(applicationContext)
         recordLog("Service", "ON", "Accessibility service connected")
     }
 
@@ -104,13 +141,11 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        stopAllActions()
+        stopAllAssistantWorkInternal()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        floatingPanel?.destroy()
-        floatingPanel = null
-        _isOverlayVisible.value = false
+        teardownServiceResources()
         instance = null
         _isConnected.value = false
         recordLog("Service", "OFF", "Accessibility service disconnected")
@@ -118,12 +153,380 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        teardownServiceResources()
+        instance = null
+        _isConnected.value = false
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun teardownServiceResources() {
+        InstalledAppCache.unregisterPackageReceiver(applicationContext)
+        stopAllAssistantWorkInternal()
+        destroySpeechRecognizerOnMain()
+        try {
+            tts?.stop()
+            tts?.shutdown()
+        } catch (_: Exception) {
+        }
+        tts = null
+        ttsReady = false
         floatingPanel?.destroy()
         floatingPanel = null
         _isOverlayVisible.value = false
-        instance = null
-        _isConnected.value = false
-        super.onDestroy()
+    }
+
+    private fun initServiceTts() {
+        if (tts != null) return
+        try {
+            tts = TextToSpeech(this) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    val engine = tts ?: return@TextToSpeech
+                    val localeIn = Locale("en", "IN")
+                    val langRes = engine.setLanguage(localeIn)
+                    if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                        engine.setLanguage(Locale.US)
+                    }
+                    engine.setSpeechRate(1.04f)
+                    engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) {
+                            _isAssistantSpeaking.value = true
+                        }
+
+                        override fun onDone(utteranceId: String?) {
+                            _isAssistantSpeaking.value = false
+                        }
+
+                        @Deprecated("Deprecated in Java")
+                        override fun onError(utteranceId: String?) {
+                            _isAssistantSpeaking.value = false
+                        }
+
+                        override fun onError(utteranceId: String?, errorCode: Int) {
+                            _isAssistantSpeaking.value = false
+                        }
+                    })
+                    ttsReady = true
+                    pendingUtterance?.let { (text, flush) ->
+                        pendingUtterance = null
+                        speakOnService(text, flushQueue = flush)
+                    }
+                } else {
+                    Log.w("ElectronPerf", "service_tts_init_failed status=$status")
+                }
+            }
+        } catch (e: Exception) {
+            Log.e("ElectronPerf", "service_tts_error msg=${e.localizedMessage}", e)
+        }
+    }
+
+    private fun speakOnService(rawText: String, flushQueue: Boolean) {
+        val text = rawText.trim()
+        if (text.isEmpty()) return
+        if (!ttsReady || tts == null) {
+            pendingUtterance = text to flushQueue
+            initServiceTts()
+            return
+        }
+        try {
+            val mode = if (flushQueue) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            val id = "electron_svc_${UUID.randomUUID()}"
+            tts?.speak(text, mode, null, id)
+            _isAssistantSpeaking.value = true
+        } catch (e: Exception) {
+            Log.w("ElectronPerf", "service_tts_speak_error msg=${e.localizedMessage}")
+        }
+    }
+
+    private fun stopSpeechOnService() {
+        pendingUtterance = null
+        try {
+            tts?.stop()
+        } catch (_: Exception) {
+        }
+        _isAssistantSpeaking.value = false
+    }
+
+    /**
+     * Always creates SpeechRecognizer strictly on the main thread.
+     * After any error (including ERROR_RECOGNIZER_BUSY), destroys and recreates a clean instance.
+     */
+    private fun ensureSpeechRecognizerOnMain(forceRecreate: Boolean = false) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { ensureSpeechRecognizerOnMain(forceRecreate) }
+            return
+        }
+        if (forceRecreate) {
+            destroySpeechRecognizerOnMain()
+        }
+        if (speechRecognizer != null) return
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            Log.w("ElectronPerf", "speech_unavailable on device")
+            return
+        }
+        try {
+            val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+            recognizer.setRecognitionListener(serviceRecognitionListener)
+            speechRecognizer = recognizer
+            isRecreatingRecognizer = false
+            Log.d("ElectronPerf", "speech_recognizer_created main_thread=true")
+        } catch (e: Exception) {
+            speechRecognizer = null
+            Log.e("ElectronPerf", "speech_recognizer_create_error msg=${e.localizedMessage}", e)
+        }
+    }
+
+    private fun destroySpeechRecognizerOnMain() {
+        isListeningActive = false
+        _isAssistantListening.value = false
+        val old = speechRecognizer
+        speechRecognizer = null
+        if (old != null) {
+            try {
+                old.stopListening()
+            } catch (_: Exception) {
+            }
+            try {
+                old.cancel()
+            } catch (_: Exception) {
+            }
+            try {
+                old.destroy()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun scheduleRecreateRecognizer(delayMs: Long) {
+        if (isRecreatingRecognizer) return
+        isRecreatingRecognizer = true
+        destroySpeechRecognizerOnMain()
+        mainHandler.postDelayed({
+            isRecreatingRecognizer = false
+            if (instance === this) {
+                ensureSpeechRecognizerOnMain(forceRecreate = true)
+            }
+        }, delayMs)
+    }
+
+    private val serviceRecognitionListener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {
+            speechStartMs = SystemClock.elapsedRealtime()
+            isListeningActive = true
+            _isAssistantListening.value = true
+        }
+
+        override fun onBeginningOfSpeech() {
+            speechStartMs = SystemClock.elapsedRealtime()
+        }
+
+        override fun onRmsChanged(rmsdB: Float) = Unit
+        override fun onBufferReceived(buffer: ByteArray?) = Unit
+
+        override fun onEndOfSpeech() {
+            isListeningActive = false
+            _isAssistantListening.value = false
+        }
+
+        override fun onPartialResults(partialResults: Bundle?) = Unit
+        override fun onEvent(eventType: Int, params: Bundle?) = Unit
+
+        override fun onError(error: Int) {
+            val elapsed = (SystemClock.elapsedRealtime() - speechStartMs).coerceAtLeast(0L)
+            isListeningActive = false
+            _isAssistantListening.value = false
+            val errLabel = speechErrorLabel(error)
+            Log.w("ElectronPerf", "service_speech_error code=$error ($errLabel) ms=$elapsed")
+            recordLog("Mic", "ERROR", "$errLabel (${elapsed}ms) — recreating")
+            val delayMs = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 350L else 180L
+            // Always recreate recognizer after error (no auto-restart listening!)
+            scheduleRecreateRecognizer(delayMs = delayMs)
+        }
+
+        override fun onResults(results: Bundle?) {
+            val elapsed = (SystemClock.elapsedRealtime() - speechStartMs).coerceAtLeast(0L)
+            isListeningActive = false
+            _isAssistantListening.value = false
+            val heard = results
+                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                ?.firstOrNull()
+                ?.trim()
+                .orEmpty()
+            if (heard.isNotEmpty()) {
+                Log.d("ElectronPerf", "speech_result ms=$elapsed text=\"$heard\"")
+                recordLog("Speech", "FINAL", "${elapsed}ms: ${heard.take(48)}")
+                floatingPanel?.setCommandText(heard)
+                executeAssistantCommandInternal(
+                    rawCommand = heard,
+                    speechElapsedMs = elapsed,
+                    speakReply = true,
+                    onComplete = null
+                )
+            } else {
+                recordLog("Speech", "EMPTY", "No speech heard (${elapsed}ms)")
+            }
+        }
+    }
+
+    private fun speechErrorLabel(code: Int): String = when (code) {
+        SpeechRecognizer.ERROR_AUDIO -> "AUDIO"
+        SpeechRecognizer.ERROR_CLIENT -> "CLIENT"
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "NO_MIC_PERM"
+        SpeechRecognizer.ERROR_NETWORK -> "NETWORK"
+        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "NETWORK_TIMEOUT"
+        SpeechRecognizer.ERROR_NO_MATCH -> "NO_MATCH"
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "RECOGNIZER_BUSY"
+        SpeechRecognizer.ERROR_SERVER -> "SERVER"
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "SPEECH_TIMEOUT"
+        else -> "CODE_$code"
+    }
+
+    private fun toggleMicOnMain() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { toggleMicOnMain() }
+            return
+        }
+        if (isListeningActive) {
+            try {
+                speechRecognizer?.stopListening()
+            } catch (_: Exception) {
+            }
+            isListeningActive = false
+            _isAssistantListening.value = false
+            return
+        }
+        val hasMic = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMic) {
+            recordLog("Mic", "BLOCKED", "Grant Microphone permission in Electron AI")
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            recordLog("Mic", "FAILED", "Speech recognition unavailable on device")
+            return
+        }
+        // Stop any speaking TTS immediately before listening
+        stopSpeechOnService()
+        ensureSpeechRecognizerOnMain(forceRecreate = false)
+        val recognizer = speechRecognizer ?: run {
+            ensureSpeechRecognizerOnMain(forceRecreate = true)
+            speechRecognizer
+        } ?: run {
+            recordLog("Mic", "FAILED", "Could not create SpeechRecognizer")
+            return
+        }
+        try {
+            speechStartMs = SystemClock.elapsedRealtime()
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "en-IN")
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 800L)
+            }
+            isListeningActive = true
+            _isAssistantListening.value = true
+            recognizer.startListening(intent)
+        } catch (e: Exception) {
+            Log.e("ElectronPerf", "start_listening_error msg=${e.localizedMessage}", e)
+            recordLog("Mic", "ERROR", "${e.localizedMessage ?: "startListening failed"} — recreating")
+            scheduleRecreateRecognizer(delayMs = 250L)
+        }
+    }
+
+    private fun executeAssistantCommandInternal(
+        rawCommand: String,
+        speechElapsedMs: Long?,
+        speakReply: Boolean,
+        onComplete: ((DeviceAgentRunResult) -> Unit)?
+    ) {
+        val clean = rawCommand.trim()
+        if (clean.isEmpty()) return
+        stopSpeechOnService()
+        activeCommandJob?.cancel()
+        activeCommandJob = serviceScope.launch {
+            val result = GeminiDeviceAgent.runCommand(
+                context = applicationContext,
+                userCommand = clean,
+                speechElapsedMs = speechElapsedMs,
+                onSpeakSentence = if (speakReply) {
+                    { sentence, flushQueue -> speakOnService(sentence, flushQueue = flushQueue) }
+                } else {
+                    null
+                }
+            )
+            _lastTiming.value = result.timing
+            _lastAssistantReply.value = result.finalMessage
+            if (speakReply && !result.usedStreamingQa && !result.stoppedByUser && result.finalMessage.isNotBlank()) {
+                speakOnService(result.finalMessage, flushQueue = true)
+            }
+            onComplete?.invoke(result)
+        }
+    }
+
+    private fun retryPendingOnService(onComplete: ((DeviceAgentRunResult?) -> Unit)?) {
+        stopSpeechOnService()
+        activeCommandJob?.cancel()
+        activeCommandJob = serviceScope.launch {
+            val res = GeminiDeviceAgent.approveAndRetryPending(
+                context = applicationContext,
+                onSpeakSentence = { sentence, flushQueue -> speakOnService(sentence, flushQueue = flushQueue) }
+            )
+            if (res != null) {
+                _lastTiming.value = res.timing
+                _lastAssistantReply.value = res.finalMessage
+            }
+            onComplete?.invoke(res)
+        }
+    }
+
+    private fun stopAllAssistantWorkInternal() {
+        stopRequested = true
+        _stopVersion.value = _stopVersion.value + 1L
+        _pendingConfirmation.value = null
+        activeCommandJob?.cancel()
+        activeCommandJob = null
+        stopSpeechOnService()
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            try {
+                speechRecognizer?.cancel()
+            } catch (_: Exception) {
+            }
+            isListeningActive = false
+            _isAssistantListening.value = false
+        } else {
+            mainHandler.post {
+                try {
+                    speechRecognizer?.cancel()
+                } catch (_: Exception) {
+                }
+                isListeningActive = false
+                _isAssistantListening.value = false
+            }
+        }
+        GeminiDeviceAgent.stop()
+    }
+
+    private fun getRealScreenSize(): Pair<Float, Float> {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val wm = getSystemService(WindowManager::class.java)
+                val bounds = wm?.maximumWindowMetrics?.bounds
+                if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                    return bounds.width().toFloat() to bounds.height().toFloat()
+                }
+            }
+            val dm = resources.displayMetrics
+            dm.widthPixels.toFloat().coerceAtLeast(100f) to dm.heightPixels.toFloat().coerceAtLeast(100f)
+        } catch (_: Exception) {
+            val dm = resources.displayMetrics
+            dm.widthPixels.toFloat().coerceAtLeast(100f) to dm.heightPixels.toFloat().coerceAtLeast(100f)
+        }
     }
 
     companion object {
@@ -156,6 +559,75 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
 
         private val _windowStateVersion = MutableStateFlow(0L)
         val windowStateVersion: StateFlow<Long> = _windowStateVersion.asStateFlow()
+
+        private val _isAssistantListening = MutableStateFlow(false)
+        val isAssistantListening: StateFlow<Boolean> = _isAssistantListening.asStateFlow()
+
+        private val _isAssistantSpeaking = MutableStateFlow(false)
+        val isAssistantSpeaking: StateFlow<Boolean> = _isAssistantSpeaking.asStateFlow()
+
+        private val _lastTiming = MutableStateFlow(CommandTimingSnapshot())
+        val lastTiming: StateFlow<CommandTimingSnapshot> = _lastTiming.asStateFlow()
+
+        private val _lastAssistantReply = MutableStateFlow("")
+        val lastAssistantReply: StateFlow<String> = _lastAssistantReply.asStateFlow()
+
+        fun toggleAssistantMic() {
+            val service = instance
+            if (service == null) {
+                recordLog("Mic", "FAILED", "Enable Accessibility Service first")
+                return
+            }
+            service.toggleMicOnMain()
+        }
+
+        fun submitAssistantCommand(
+            rawCommand: String,
+            speechElapsedMs: Long? = null,
+            speakReply: Boolean = true,
+            onComplete: ((DeviceAgentRunResult) -> Unit)? = null
+        ): Boolean {
+            val service = instance ?: return false
+            service.executeAssistantCommandInternal(
+                rawCommand = rawCommand,
+                speechElapsedMs = speechElapsedMs,
+                speakReply = speakReply,
+                onComplete = onComplete
+            )
+            return true
+        }
+
+        fun retryPendingAssistantStep(onComplete: ((DeviceAgentRunResult?) -> Unit)? = null): Boolean {
+            val service = instance ?: return false
+            service.retryPendingOnService(onComplete)
+            return true
+        }
+
+        fun dismissPendingAssistantRetry() {
+            GeminiDeviceAgent.dismissPendingRetry()
+        }
+
+        fun speakAssistantText(text: String, flushQueue: Boolean = true) {
+            instance?.speakOnService(text, flushQueue = flushQueue)
+        }
+
+        fun stopAssistantSpeech() {
+            instance?.stopSpeechOnService()
+        }
+
+        fun stopAllAssistantWork() {
+            val svc = instance
+            if (svc != null) {
+                svc.stopAllAssistantWorkInternal()
+            } else {
+                stopRequested = true
+                _stopVersion.value = _stopVersion.value + 1L
+                _pendingConfirmation.value = null
+                _isAssistantListening.value = false
+                _isAssistantSpeaking.value = false
+                GeminiDeviceAgent.stop()
+            }
+        }
 
         fun currentScreenVersion(): Long = _screenChangeVersion.value
 
@@ -238,7 +710,9 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             stopRequested = true
             _stopVersion.value = _stopVersion.value + 1L
             _pendingConfirmation.value = null
-            instance?.floatingPanel?.stopSpeech()
+            instance?.stopSpeechOnService()
+            instance?.activeCommandJob?.cancel()
+            instance?.activeCommandJob = null
             recordLog("STOP", "STOPPED", "All automated actions halted by user")
         }
 
@@ -278,6 +752,209 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             val pending = _pendingConfirmation.value ?: return
             _pendingConfirmation.value = null
             recordLog(pending.actionName, "CANCELLED", "Cancelled by user confirmation")
+        }
+
+        fun requestConfirmation(
+            title: String,
+            detail: String,
+            actionName: String,
+            execute: suspend () -> Pair<Boolean, String>
+        ) {
+            _pendingConfirmation.value = PendingSensitiveConfirmation(
+                id = idCounter.getAndIncrement(),
+                title = title,
+                detail = detail,
+                actionName = actionName,
+                execute = execute
+            )
+            recordLog(actionName, "CONFIRM", detail)
+        }
+
+        /**
+         * Resolves a user selection from the top-3 disambiguation picker:
+         * 1) Saves the spoken/typed phrase persistently as a nickname for the chosen app
+         * 2) Clears the pending picker on both floating panel and in-app modal
+         * 3) Immediately launches the chosen app using the reliable two-stage launcher
+         */
+        fun resolvePendingAppChoice(context: Context, chosenEntry: CachedAppEntry) {
+            val pending = InstalledAppCache.pendingDisambiguation.value
+            val queryToSave = pending?.query.orEmpty()
+            InstalledAppCache.learnNicknameAndClear(context.applicationContext, chosenEntry, queryToSave)
+            if (queryToSave.isNotBlank()) {
+                recordLog("Nickname", "OK", "Saved \"$queryToSave\" → ${chosenEntry.displayLabel}")
+            }
+            val scope = instance?.serviceScope
+            val appCtx = context.applicationContext
+            if (scope != null) {
+                scope.launch {
+                    val (ok, detail) = openAppReliably(appCtx, chosenEntry)
+                    _lastAssistantReply.value = detail
+                    if (ok) {
+                        speakAssistantText(detail, flushQueue = true)
+                    } else {
+                        speakAssistantText(detail, flushQueue = true)
+                    }
+                }
+            }
+        }
+
+        fun cancelPendingAppChoice() {
+            val pending = InstalledAppCache.pendingDisambiguation.value ?: return
+            InstalledAppCache.clearDisambiguation()
+            recordLog("Open App", "CANCELLED", "Cancelled picker for \"${pending.query}\"")
+        }
+
+        /**
+         * Two-stage reliable app launcher:
+         * - Stage 1: Launch from AccessibilityService via getLaunchIntentForPackage + FLAG_ACTIVITY_NEW_TASK.
+         * - Stage 2 (Fallback): Go Home -> open app drawer -> find & tap the app by visible name.
+         * If both fail, returns the real error reason.
+         */
+        suspend fun openAppReliably(
+            context: Context,
+            entry: CachedAppEntry
+        ): Pair<Boolean, String> = withContext(Dispatchers.Main) {
+            val service = instance
+            val launchCtx = service ?: context.applicationContext
+            val pm = launchCtx.packageManager
+            var stage1Error: String? = null
+
+            val launchIntent = try {
+                pm.getLaunchIntentForPackage(entry.packageName)
+            } catch (e: Exception) {
+                stage1Error = "getLaunchIntent failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
+                null
+            }.also { intent ->
+                if (intent == null) {
+                    Log.w("ElectronPerf", "open_stage1_null_intent pkg=${entry.packageName}")
+                }
+            }
+
+            if (launchIntent != null) {
+                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                val beforeWinVer = _windowStateVersion.value
+                val startAttempt = try {
+                    launchCtx.startActivity(launchIntent)
+                    null
+                } catch (e: Exception) {
+                    "Launch intent error: ${e.localizedMessage ?: e.javaClass.simpleName}"
+                }
+                if (startAttempt == null) {
+                    if (service == null) {
+                        recordLog("Open App", "OK", "Opened ${entry.displayLabel}")
+                        return@withContext true to "Opened ${entry.displayLabel}"
+                    }
+                    awaitScreenChange(
+                        afterScreenVersion = _screenChangeVersion.value,
+                        afterWindowVersion = beforeWinVer,
+                        expectWindowSwitch = true,
+                        timeoutMs = 1_500L
+                    )
+                    val activePkg = service.rootInActiveWindow?.packageName?.toString().orEmpty()
+                    if (activePkg == entry.packageName || activePkg != context.packageName) {
+                        recordLog("Open App", "OK", "Opened ${entry.displayLabel}")
+                        return@withContext true to "Opened ${entry.displayLabel}"
+                    }
+                    stage1Error = "Intent did not switch to ${entry.displayLabel}"
+                } else {
+                    stage1Error = startAttempt
+                }
+            } else {
+                stage1Error = "No launch intent for ${entry.displayLabel} (${entry.packageName})"
+            }
+
+            // Stage 2: Accessibility fallback -> go Home, open app drawer, tap app by name
+            if (service == null) {
+                val msg = "$stage1Error. Enable Accessibility Service for app-drawer fallback."
+                recordLog("Open App", "FAILED", msg)
+                return@withContext false to msg
+            }
+
+            Log.w("ElectronPerf", "open_stage2_fallback pkg=${entry.packageName} label=\"${entry.displayLabel}\" reason=\"$stage1Error\"")
+            recordLog("Open App", "RETRY", "Trying Home + app drawer for ${entry.displayLabel}")
+
+            val homeOk = service.performGlobalAction(GLOBAL_ACTION_HOME)
+            if (!homeOk) {
+                val msg = "Failed to open ${entry.displayLabel}: $stage1Error; Home action failed."
+                recordLog("Open App", "FAILED", msg)
+                return@withContext false to msg
+            }
+            awaitScreenChange(
+                afterScreenVersion = _screenChangeVersion.value,
+                afterWindowVersion = _windowStateVersion.value,
+                expectWindowSwitch = true,
+                timeoutMs = 1_200L
+            )
+
+            // Check if the icon is already visible on the Home screen
+            val homeMatch = service.findAppIconNodeByName(entry.displayLabel)
+            if (homeMatch != null && service.clickNodeOrBounds(homeMatch)) {
+                recordLog("Open App", "OK", "Tapped ${entry.displayLabel} on Home screen")
+                return@withContext true to "Opened ${entry.displayLabel}"
+            }
+
+            // Open the app drawer via labeled Apps button or bottom-to-top swipe gesture
+            val drawerButton = service.findAppDrawerTrigger()
+            if (drawerButton != null) {
+                service.clickNodeOrBounds(drawerButton)
+            } else {
+                val (w, h) = service.getRealScreenSize()
+                service.floatingPanel?.setTouchPassThrough(true)
+                try {
+                    service.dispatchSwipeGesture(
+                        startX = w * 0.50f,
+                        startY = h * 0.84f,
+                        endX = w * 0.50f,
+                        endY = h * 0.25f,
+                        durationMs = 280L
+                    )
+                } finally {
+                    service.floatingPanel?.setTouchPassThrough(false)
+                }
+            }
+            awaitScreenChange(
+                afterScreenVersion = _screenChangeVersion.value,
+                afterWindowVersion = null,
+                expectWindowSwitch = false,
+                timeoutMs = 1_200L
+            )
+
+            // Scan app drawer (up to 3 scroll pages) for the app label
+            val (w, h) = service.getRealScreenSize()
+            for (attempt in 0 until 4) {
+                if (stopRequested) {
+                    return@withContext false to "Open cancelled by user."
+                }
+                val iconNode = service.findAppIconNodeByName(entry.displayLabel)
+                if (iconNode != null && service.clickNodeOrBounds(iconNode)) {
+                    recordLog("Open App", "OK", "Opened ${entry.displayLabel} from app drawer")
+                    return@withContext true to "Opened ${entry.displayLabel}"
+                }
+                if (attempt < 3) {
+                    service.floatingPanel?.setTouchPassThrough(true)
+                    try {
+                        service.dispatchSwipeGesture(
+                            startX = w * 0.50f,
+                            startY = h * 0.72f,
+                            endX = w * 0.50f,
+                            endY = h * 0.28f,
+                            durationMs = 280L
+                        )
+                    } finally {
+                        service.floatingPanel?.setTouchPassThrough(false)
+                    }
+                    awaitScreenChange(
+                        afterScreenVersion = _screenChangeVersion.value,
+                        afterWindowVersion = null,
+                        expectWindowSwitch = false,
+                        timeoutMs = 900L
+                    )
+                }
+            }
+
+            val finalErr = "Could not open ${entry.displayLabel}: $stage1Error, and app not found in app drawer."
+            recordLog("Open App", "FAILED", finalErr)
+            false to finalErr
         }
 
         fun isEnabled(context: Context): Boolean {
@@ -431,11 +1108,13 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
         }
 
         /**
-         * Scrolls the active screen smoothly in the requested reading direction:
-         * - "down" = reveal lower content (finger swipes UP)
-         * - "up" = reveal upper content (finger swipes DOWN)
-         * - "left" = reveal content to the left (finger swipes RIGHT)
-         * - "right" = reveal content to the right (finger swipes LEFT)
+         * Scrolls the active screen using real dispatchGesture swipes sized from the true screen bounds:
+         * - scroll down: 75% -> 25% of height at center X, 300ms
+         * - scroll up: 25% -> 75% of height at center X, 300ms
+         * - scroll right: 80% -> 20% of width at center Y, 300ms
+         * - scroll left: 20% -> 80% of width at center Y, 300ms
+         * - "thoda" (amount = "small"): half that distance centered at 50%
+         * - "3 baar" (repeatCount = 3): repeats sequentially, waiting for each gesture callback to finish.
          */
         suspend fun scroll(
             direction: String,
@@ -447,108 +1126,70 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             val dir = direction.trim().lowercase()
             val count = repeatCount.coerceIn(1, 8)
             val isSmall = amount.equals("small", ignoreCase = true)
-            val isLarge = amount.equals("large", ignoreCase = true)
-            val dm = service.resources.displayMetrics
-            val w = dm.widthPixels.toFloat().coerceAtLeast(100f)
-            val h = dm.heightPixels.toFloat().coerceAtLeast(100f)
+            val (w, h) = service.getRealScreenSize()
 
             val label = when {
                 dir.contains("up") || dir.contains("upar") || dir.contains("top") -> "up"
-                dir.contains("left") || dir.contains("baye") -> "left"
-                dir.contains("right") || dir.contains("daye") -> "right"
+                dir.contains("left") || dir.contains("baye") || dir.contains("baaye") -> "left"
+                dir.contains("right") || dir.contains("daye") || dir.contains("daaye") -> "right"
                 else -> "down"
             }
-            val isVertical = label == "up" || label == "down"
-            val nodeAction = if (label == "up" || label == "left") {
-                AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-            } else {
-                AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+
+            // Full distance: vertical 75% <-> 25% (span 50%); horizontal 80% <-> 20% (span 60%)
+            // "thoda" (small) = exact half distance centered at 50%
+            val halfSpanY = if (isSmall) 0.125f else 0.25f
+            val halfSpanX = if (isSmall) 0.15f else 0.30f
+            val centerX = w * 0.50f
+            val centerY = h * 0.50f
+
+            val vector = when (label) {
+                "up" -> ScrollVector(centerX, h * (0.50f - halfSpanY), centerX, h * (0.50f + halfSpanY), "up")
+                "left" -> ScrollVector(w * (0.50f - halfSpanX), centerY, w * (0.50f + halfSpanX), centerY, "left")
+                "right" -> ScrollVector(w * (0.50f + halfSpanX), centerY, w * (0.50f - halfSpanX), centerY, "right")
+                else -> ScrollVector(centerX, h * (0.50f + halfSpanY), centerX, h * (0.50f - halfSpanY), "down")
             }
 
+            // Temporarily make overlay untouchable / collapsed so it never intercepts the swipe
+            service.floatingPanel?.setTouchPassThrough(true)
             stopRequested = false
             var completed = 0
-            for (step in 0 until count) {
-                if (stopRequested) {
-                    recordLog("Scroll $label", "STOPPED", "Stopped after $completed step(s)")
-                    return@withContext false to "Scroll stopped by user."
-                }
-                val bestContainer = service.findBestScrollableNode(
-                    isVertical = isVertical,
-                    actionId = nodeAction,
-                    screenW = w.toInt(),
-                    screenH = h.toInt()
-                )
-                val containerRect = bestContainer?.let { node ->
-                    Rect().also { node.getBoundsInScreen(it) }
-                }
-
-                // Prefer direct native container scroll for normal/large moves on RecyclerView/LazyColumn/WebView
-                // (never blocked by clickable banners/videos/bottom bars). Use gentle swipe for "small" nudges.
-                var stepOk = false
-                if (!isSmall && bestContainer != null) {
-                    stepOk = try {
-                        bestContainer.performAction(nodeAction)
-                    } catch (_: Exception) {
-                        false
+            try {
+                for (step in 0 until count) {
+                    if (stopRequested) {
+                        recordLog("Scroll $label", "STOPPED", "Stopped after $completed step(s)")
+                        return@withContext false to "Scroll stopped by user."
                     }
-                    if (stepOk) {
-                        Log.i("ElectronTouchA11y", "Native scroll $label ok on ${bestContainer.className}")
-                    }
-                }
-
-                if (!stepOk) {
-                    val vector = service.computeSafeScrollVector(
-                        label = label,
-                        w = w,
-                        h = h,
-                        container = containerRect,
-                        isSmall = isSmall,
-                        isLarge = isLarge
-                    )
-                    val durationMs = when {
-                        isSmall -> 320L
-                        isLarge -> 200L
-                        else -> 240L
-                    }
-                    stepOk = service.dispatchSwipeGesture(
+                    val stepOk = service.dispatchSwipeGesture(
                         startX = vector.startX,
                         startY = vector.startY,
                         endX = vector.endX,
                         endY = vector.endY,
-                        durationMs = durationMs
+                        durationMs = 300L
+                    )
+                    Log.i(
+                        "ElectronPerf",
+                        "gesture_scroll dir=$label step=${step + 1}/$count small=$isSmall ok=$stepOk " +
+                            "(${vector.startX.toInt()},${vector.startY.toInt()})->(${vector.endX.toInt()},${vector.endY.toInt()})"
                     )
                     if (stepOk) {
-                        Log.i("ElectronTouchA11y", "Gesture scroll $label ok (${vector.startY.toInt()}->${vector.endY.toInt()})")
+                        completed++
+                    } else if (completed == 0) {
+                        break
                     }
                 }
-
-                if (!stepOk && isSmall && bestContainer != null) {
-                    stepOk = try {
-                        bestContainer.performAction(nodeAction)
-                    } catch (_: Exception) {
-                        false
-                    }
-                }
-
-                if (stepOk) {
-                    completed++
-                } else if (completed > 0 && count > 1) {
-                    // Already reached top/bottom edge on a multi-scroll ("sabse upar" / "sabse niche")
-                    break
-                }
-                if (step < count - 1) {
-                    delay(if (isLarge) 170L else 220L)
-                }
+            } finally {
+                service.floatingPanel?.setTouchPassThrough(false)
             }
 
             if (completed > 0) {
+                val distTag = if (isSmall) " slightly" else ""
                 val suffix = if (completed > 1) " ($completed×)" else ""
-                val msg = "Scrolled $label$suffix"
+                val msg = "Scrolled $label$distTag$suffix"
                 recordLog("Scroll", "OK", msg)
                 true to msg
             } else {
-                recordLog("Scroll", "FAILED", "Could not scroll $label")
-                false to "Could not scroll this screen further."
+                recordLog("Scroll", "FAILED", "Gesture scroll $label cancelled")
+                false to "Scroll gesture was cancelled."
             }
         }
 
@@ -1203,6 +1844,52 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                     return match
                 }
             }
+        }
+        return null
+    }
+
+    private fun findAppDrawerTrigger(): AccessibilityNodeInfo? {
+        val labels = listOf("apps", "all apps", "app drawer", "apps list")
+        for (root in collectActiveRoots()) {
+            for (lbl in labels) {
+                val found = findBestMatchingNode(root, lbl)
+                if (found != null && !isSensitiveNode(found)) {
+                    val t = found.text?.toString()?.trim().orEmpty().lowercase()
+                    val d = found.contentDescription?.toString()?.trim().orEmpty().lowercase()
+                    if (t == lbl || d == lbl) return found
+                }
+            }
+        }
+        return null
+    }
+
+    private fun findAppIconNodeByName(appLabel: String): AccessibilityNodeInfo? {
+        val normTarget = InstalledAppCache.normalizeText(appLabel)
+        val compactTarget = InstalledAppCache.compactText(normTarget)
+        if (normTarget.isBlank()) return null
+        for (root in collectActiveRoots()) {
+            val exact = findNormalizedIconMatch(root, normTarget, compactTarget)
+            if (exact != null && !isSensitiveNode(exact)) return exact
+        }
+        return null
+    }
+
+    private fun findNormalizedIconMatch(
+        node: AccessibilityNodeInfo?,
+        normTarget: String,
+        compactTarget: String
+    ): AccessibilityNodeInfo? {
+        if (node == null || !node.isVisibleToUser) return null
+        val textNorm = InstalledAppCache.normalizeText(node.text?.toString().orEmpty())
+        val descNorm = InstalledAppCache.normalizeText(node.contentDescription?.toString().orEmpty())
+        if (textNorm == normTarget || descNorm == normTarget ||
+            (compactTarget.length >= 2 && (InstalledAppCache.compactText(textNorm) == compactTarget || InstalledAppCache.compactText(descNorm) == compactTarget))
+        ) {
+            return node
+        }
+        for (i in 0 until node.childCount) {
+            val childMatch = findNormalizedIconMatch(node.getChild(i), normTarget, compactTarget)
+            if (childMatch != null) return childMatch
         }
         return null
     }

@@ -6,6 +6,7 @@ import android.util.Log
 import com.example.device.AgentScreenSnapshot
 import com.example.device.AgentToolAction
 import com.example.device.AutonomousActionEngine
+import com.example.device.CommandTimingSnapshot
 import com.example.device.ElectronTouchAccessibilityService
 import com.example.device.FastLocalCommandMatcher
 import com.example.device.InstalledAppCache
@@ -45,7 +46,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 private const val PERF_TAG = "ElectronPerf"
 private const val AGENT_MODEL = "gemini-3.5-flash-lite"
-private const val GEMINI_CALL_TIMEOUT_MS = 12_000L
+private const val GEMINI_CALL_TIMEOUT_MS = 8_000L
 private const val MAX_PLAN_STEPS = 10
 private const val DUPLICATE_WINDOW_MS = 1_200L
 
@@ -64,8 +65,9 @@ data class AgentLoopStatus(
     val maxSteps: Int = MAX_PLAN_STEPS,
     val goal: String = "",
     val lastStepSummary: String = "",
-    val source: String = "", // "LOCAL" or "AI"
+    val source: String = "", // "LOCAL", "AI", or "Q&A"
     val totalMs: Long = 0L,
+    val timing: CommandTimingSnapshot = CommandTimingSnapshot(),
     val awaitingConfirmation: Boolean = false,
     val awaitingRetryApproval: Boolean = false,
     val stoppedByUser: Boolean = false,
@@ -78,7 +80,9 @@ data class DeviceAgentRunResult(
     val stoppedByUser: Boolean,
     val reachedStepLimit: Boolean,
     val usedAi: Boolean = false,
+    val usedStreamingQa: Boolean = false,
     val totalMs: Long = 0L,
+    val timing: CommandTimingSnapshot = CommandTimingSnapshot(),
     val errorMessage: String? = null,
     val toolResults: List<ToolExecutionResult> = emptyList(),
     val executedActions: List<AgentToolAction> = emptyList()
@@ -113,6 +117,9 @@ object GeminiDeviceAgent {
 
     private val _status = MutableStateFlow(AgentLoopStatus())
     val status: StateFlow<AgentLoopStatus> = _status.asStateFlow()
+
+    private val _timings = MutableStateFlow(CommandTimingSnapshot())
+    val timings: StateFlow<CommandTimingSnapshot> = _timings.asStateFlow()
 
     private val _pendingRetry = MutableStateFlow<PendingRetryRequest?>(null)
     val pendingRetry: StateFlow<PendingRetryRequest?> = _pendingRetry.asStateFlow()
@@ -319,6 +326,25 @@ object GeminiDeviceAgent {
         )
     }
 
+    private val qaModel: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = AGENT_MODEL,
+            generationConfig = generationConfig {
+                temperature = 0.3f
+                maxOutputTokens = 140
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.MINIMAL
+                }
+            },
+            systemInstruction = content {
+                text(
+                    "Reply in the user's language (English, Hinglish, or Hindi). " +
+                        "STRICT: Maximum 2 short spoken sentences. No markdown, no bullets, no emojis, no extra fluff."
+                )
+            }
+        )
+    }
+
     fun stop() {
         runIdCounter.incrementAndGet() // Immediately invalidates any in-flight command
         stopRequested.set(true)
@@ -348,6 +374,7 @@ object GeminiDeviceAgent {
         context: Context,
         honorific: String = "Sir",
         callbacks: JarvisHostCallbacks? = null,
+        onSpeakSentence: ((String, Boolean) -> Unit)? = null,
         onStepUpdate: ((AgentLoopStatus) -> Unit)? = null
     ): DeviceAgentRunResult? {
         val pending = _pendingRetry.value ?: return null
@@ -362,6 +389,7 @@ object GeminiDeviceAgent {
             isRetryReplan = true,
             failedContext = "Previous step '${pending.failedStepLabel}' failed: ${pending.failureDetail}. Complete ONLY what remains.",
             speechElapsedMs = null,
+            onSpeakSentence = onSpeakSentence,
             onStepUpdate = onStepUpdate
         )
     }
@@ -381,6 +409,7 @@ object GeminiDeviceAgent {
         isRetryReplan: Boolean = false,
         failedContext: String? = null,
         speechElapsedMs: Long? = null,
+        onSpeakSentence: ((sentence: String, flushQueue: Boolean) -> Unit)? = null,
         onStepUpdate: ((AgentLoopStatus) -> Unit)? = null
     ): DeviceAgentRunResult {
         val cleanGoal = userCommand.trim()
@@ -441,8 +470,7 @@ object GeminiDeviceAgent {
         }
 
         // ─────────────────────────────────────────────────────────────────────
-        // PATH 2: SINGLE-CALL GEMINI 3.5 FLASH-LITE (MINIMAL THINKING)
-        // No screenshots, no chat history, max 50 interactive elements.
+        // PATH 2: STREAMING Q&A (generateContentStream, speak at sentence #1, max 2 short sentences)
         // ─────────────────────────────────────────────────────────────────────
         if (FirebaseApp.getApps(context.applicationContext).isEmpty()) {
             FirebaseApp.initializeApp(context.applicationContext)
@@ -450,17 +478,36 @@ object GeminiDeviceAgent {
         }
         if (FirebaseApp.getApps(context.applicationContext).isEmpty()) {
             val msg = "Firebase AI Logic is not configured in this build."
+            val snap = CommandTimingSnapshot(speechMs = speechElapsedMs ?: 0L, source = "AI", summary = msg, isError = true)
+            _timings.value = snap
             ElectronTouchAccessibilityService.recordLog("AI", "FAILED", msg)
             updateStatus(
-                AgentLoopStatus(isRunning = false, goal = cleanGoal, lastStepSummary = msg, source = "AI", errorMessage = msg),
+                AgentLoopStatus(isRunning = false, goal = cleanGoal, lastStepSummary = msg, source = "AI", timing = snap, errorMessage = msg),
                 onStepUpdate
             )
-            return DeviceAgentRunResult(msg, 0, false, false, usedAi = true, errorMessage = msg)
+            return DeviceAgentRunResult(msg, 0, false, false, usedAi = true, timing = snap, errorMessage = msg)
         }
 
+        if (!isRetryReplan && isQuestionPrompt(cleanGoal)) {
+            return runStreamingQuestion(
+                cleanGoal = cleanGoal,
+                myRunId = myRunId,
+                initialStopVersion = initialStopVersion,
+                commandStartMs = commandStartMs,
+                speechElapsedMs = speechElapsedMs ?: 0L,
+                onSpeakSentence = onSpeakSentence,
+                onStepUpdate = onStepUpdate
+            )
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
+        // PATH 3: SINGLE-CALL GEMINI 3.5 FLASH-LITE PLANNER (8s hard timeout, NO silent retry)
+        // ─────────────────────────────────────────────────────────────────────
         val collectedResults = mutableListOf<ToolExecutionResult>()
         val collectedActions = mutableListOf<AgentToolAction>()
         var stepsExecuted = 0
+        var totalActionMs = 0L
+        var geminiMs = 0L
 
         updateStatus(
             AgentLoopStatus(
@@ -499,7 +546,7 @@ object GeminiDeviceAgent {
             val response = withTimeout(GEMINI_CALL_TIMEOUT_MS) {
                 plannerModel.generateContent(content("user") { text(promptText) })
             }
-            val geminiMs = SystemClock.elapsedRealtime() - geminiStart
+            geminiMs = SystemClock.elapsedRealtime() - geminiStart
             Log.d(
                 PERF_TAG,
                 "gemini_call model=$AGENT_MODEL thinking=MINIMAL ms=$geminiMs retry=$isRetryReplan calls=${response.functionCalls?.size ?: 0}"
@@ -512,27 +559,39 @@ object GeminiDeviceAgent {
             val plannedCalls = (response.functionCalls ?: emptyList()).take(MAX_PLAN_STEPS)
             if (plannedCalls.isEmpty()) {
                 val totalMs = SystemClock.elapsedRealtime() - commandStartMs
-                val oneLine = oneShortLine(response.text, fallback = "Done.")
-                ElectronTouchAccessibilityService.recordLog("AI", "OK", "$oneLine (${geminiMs}ms)")
+                val twoLine = limitToMaxTwoSentences(response.text, fallback = "Done.")
+                val snap = CommandTimingSnapshot(
+                    speechMs = speechElapsedMs ?: 0L,
+                    aiMs = geminiMs,
+                    actionMs = 0L,
+                    totalMs = totalMs,
+                    source = "AI",
+                    summary = twoLine
+                )
+                _timings.value = snap
+                onSpeakSentence?.invoke(twoLine, true)
+                ElectronTouchAccessibilityService.recordLog("AI", "OK", "${snap.formatCompact()} • $twoLine")
                 updateStatus(
                     AgentLoopStatus(
                         isRunning = false,
                         currentStep = 0,
                         maxSteps = MAX_PLAN_STEPS,
                         goal = cleanGoal,
-                        lastStepSummary = oneLine,
+                        lastStepSummary = "$twoLine (${snap.formatCompact()})",
                         source = "AI",
-                        totalMs = totalMs
+                        totalMs = totalMs,
+                        timing = snap
                     ),
                     onStepUpdate
                 )
                 return DeviceAgentRunResult(
-                    finalMessage = oneLine,
+                    finalMessage = twoLine,
                     stepsExecuted = 0,
                     stoppedByUser = false,
                     reachedStepLimit = false,
                     usedAi = true,
-                    totalMs = totalMs
+                    totalMs = totalMs,
+                    timing = snap
                 )
             }
 
@@ -699,6 +758,7 @@ object GeminiDeviceAgent {
                     execResult
                 }
                 val stepMs = SystemClock.elapsedRealtime() - stepStart
+                totalActionMs += stepMs
                 collectedResults.add(finalStepResult)
 
                 if (finalStepResult.detail == "STOPPED_BY_USER" || isPreemptedOrStopped(myRunId, initialStopVersion)) {
@@ -738,6 +798,34 @@ object GeminiDeviceAgent {
                 )
 
                 if (!finalStepResult.success) {
+                    // Do not ask to retry if waiting on user top-3 app picker or confirmation
+                    if (InstalledAppCache.pendingDisambiguation.value != null) {
+                        val totalMs = SystemClock.elapsedRealtime() - commandStartMs
+                        val line = oneShortLine(finalStepResult.detail)
+                        updateStatus(
+                            AgentLoopStatus(
+                                isRunning = false,
+                                currentStep = stepNum,
+                                maxSteps = plannedCalls.size,
+                                goal = cleanGoal,
+                                lastStepSummary = line,
+                                source = "AI",
+                                totalMs = totalMs,
+                                awaitingConfirmation = true
+                            ),
+                            onStepUpdate
+                        )
+                        return DeviceAgentRunResult(
+                            finalMessage = line,
+                            stepsExecuted = stepsExecuted,
+                            stoppedByUser = false,
+                            reachedStepLimit = false,
+                            usedAi = true,
+                            totalMs = totalMs,
+                            toolResults = collectedResults,
+                            executedActions = collectedActions
+                        )
+                    }
                     // Stop immediately & ask the user before calling Gemini again (Phase 1 Q3 confirmed!)
                     if (finalStepResult.status == ToolExecutionStatus.PERMISSION_REQUIRED) {
                         val totalMs = SystemClock.elapsedRealtime() - commandStartMs
@@ -788,16 +876,26 @@ object GeminiDeviceAgent {
             val totalMs = SystemClock.elapsedRealtime() - commandStartMs
             val lastOk = collectedResults.lastOrNull()?.detail ?: "Done."
             val oneLine = oneShortLine(lastOk)
-            Log.d(PERF_TAG, "command_complete source=AI steps=$stepsExecuted geminiMs=$geminiMs totalMs=$totalMs")
+            val snap = CommandTimingSnapshot(
+                speechMs = speechElapsedMs ?: 0L,
+                aiMs = geminiMs,
+                actionMs = totalActionMs,
+                totalMs = totalMs,
+                source = "AI",
+                summary = oneLine
+            )
+            _timings.value = snap
+            Log.d(PERF_TAG, "command_complete source=AI steps=$stepsExecuted ${snap.formatCompact()}")
             updateStatus(
                 AgentLoopStatus(
                     isRunning = false,
                     currentStep = stepsExecuted,
                     maxSteps = plannedCalls.size,
                     goal = cleanGoal,
-                    lastStepSummary = "$oneLine (${totalMs}ms)",
+                    lastStepSummary = "$oneLine (${snap.formatCompact()})",
                     source = "AI",
-                    totalMs = totalMs
+                    totalMs = totalMs,
+                    timing = snap
                 ),
                 onStepUpdate
             )
@@ -808,32 +906,271 @@ object GeminiDeviceAgent {
                 reachedStepLimit = false,
                 usedAi = true,
                 totalMs = totalMs,
+                timing = snap,
                 toolResults = collectedResults,
                 executedActions = collectedActions
             )
         } catch (e: TimeoutCancellationException) {
             val totalMs = SystemClock.elapsedRealtime() - commandStartMs
-            val msg = "Gemini timed out (${totalMs}ms)."
-            Log.e(PERF_TAG, "gemini_error code=TIMEOUT ms=$totalMs", e)
-            ElectronTouchAccessibilityService.recordLog("AI", "TIMEOUT", msg)
+            val msg = "Timed out after 8 seconds (cancelled, no auto-retry)."
+            val snap = CommandTimingSnapshot(
+                speechMs = speechElapsedMs ?: 0L,
+                aiMs = if (geminiMs > 0L) geminiMs else totalMs,
+                actionMs = totalActionMs,
+                totalMs = totalMs,
+                source = "AI",
+                summary = msg,
+                isError = true
+            )
+            _timings.value = snap
+            Log.e(PERF_TAG, "gemini_error code=TIMEOUT ${snap.formatCompact()}", e)
+            ElectronTouchAccessibilityService.recordLog("AI", "TIMEOUT", "$msg • ${snap.formatCompact()}")
             updateStatus(
-                AgentLoopStatus(isRunning = false, currentStep = stepsExecuted, goal = cleanGoal, lastStepSummary = msg, source = "AI", totalMs = totalMs, errorMessage = msg),
+                AgentLoopStatus(isRunning = false, currentStep = stepsExecuted, goal = cleanGoal, lastStepSummary = msg, source = "AI", totalMs = totalMs, timing = snap, errorMessage = msg),
                 onStepUpdate
             )
-            return DeviceAgentRunResult(msg, stepsExecuted, false, false, usedAi = true, totalMs = totalMs, errorMessage = msg, toolResults = collectedResults, executedActions = collectedActions)
+            return DeviceAgentRunResult(msg, stepsExecuted, false, false, usedAi = true, totalMs = totalMs, timing = snap, errorMessage = msg, toolResults = collectedResults, executedActions = collectedActions)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             val totalMs = SystemClock.elapsedRealtime() - commandStartMs
             val (code, userMsg) = classifyGeminiError(e)
-            Log.e(PERF_TAG, "gemini_error code=$code ms=$totalMs raw=${e.message}", e)
-            ElectronTouchAccessibilityService.recordLog("AI", code, "$userMsg (${totalMs}ms)")
+            val snap = CommandTimingSnapshot(
+                speechMs = speechElapsedMs ?: 0L,
+                aiMs = if (geminiMs > 0L) geminiMs else totalMs,
+                actionMs = totalActionMs,
+                totalMs = totalMs,
+                source = "AI",
+                summary = userMsg,
+                isError = true
+            )
+            _timings.value = snap
+            Log.e(PERF_TAG, "gemini_error code=$code ${snap.formatCompact()} raw=${e.message}", e)
+            ElectronTouchAccessibilityService.recordLog("AI", code, "$userMsg • ${snap.formatCompact()}")
             updateStatus(
-                AgentLoopStatus(isRunning = false, currentStep = stepsExecuted, goal = cleanGoal, lastStepSummary = userMsg, source = "AI", totalMs = totalMs, errorMessage = userMsg),
+                AgentLoopStatus(isRunning = false, currentStep = stepsExecuted, goal = cleanGoal, lastStepSummary = userMsg, source = "AI", totalMs = totalMs, timing = snap, errorMessage = userMsg),
                 onStepUpdate
             )
-            return DeviceAgentRunResult(userMsg, stepsExecuted, false, false, usedAi = true, totalMs = totalMs, errorMessage = userMsg, toolResults = collectedResults, executedActions = collectedActions)
+            return DeviceAgentRunResult(userMsg, stepsExecuted, false, false, usedAi = true, totalMs = totalMs, timing = snap, errorMessage = userMsg, toolResults = collectedResults, executedActions = collectedActions)
         }
+    }
+
+    private suspend fun runStreamingQuestion(
+        cleanGoal: String,
+        myRunId: Long,
+        initialStopVersion: Long,
+        commandStartMs: Long,
+        speechElapsedMs: Long,
+        onSpeakSentence: ((sentence: String, flushQueue: Boolean) -> Unit)?,
+        onStepUpdate: ((AgentLoopStatus) -> Unit)?
+    ): DeviceAgentRunResult {
+        updateStatus(
+            AgentLoopStatus(
+                isRunning = true,
+                currentStep = 1,
+                maxSteps = 1,
+                goal = cleanGoal,
+                lastStepSummary = "Streaming answer…",
+                source = "Q&A"
+            ),
+            onStepUpdate
+        )
+
+        val streamStart = SystemClock.elapsedRealtime()
+        var firstSentenceMs = 0L
+        val spokenSentences = mutableListOf<String>()
+        val rawBuffer = StringBuilder()
+
+        try {
+            withTimeout(GEMINI_CALL_TIMEOUT_MS) {
+                qaModel.generateContentStream(content("user") { text(cleanGoal) }).collect { chunk ->
+                    currentCoroutineContext().ensureActive()
+                    if (isPreemptedOrStopped(myRunId, initialStopVersion)) {
+                        throw CancellationException("Stopped by user")
+                    }
+                    val part = chunk.text.orEmpty()
+                    if (part.isEmpty()) return@collect
+                    rawBuffer.append(part)
+
+                    // Flush complete sentences immediately so TTS starts speaking on sentence #1
+                    while (spokenSentences.size < 2) {
+                        val splitIdx = findSentenceBreakIndex(rawBuffer.toString())
+                        if (splitIdx < 0) break
+                        val sentence = cleanSpokenSentence(rawBuffer.substring(0, splitIdx + 1))
+                        rawBuffer.delete(0, splitIdx + 1)
+                        if (sentence.length >= 2) {
+                            val isFirst = spokenSentences.isEmpty()
+                            if (isFirst) {
+                                firstSentenceMs = SystemClock.elapsedRealtime() - streamStart
+                                Log.d(PERF_TAG, "qa_first_sentence ms=$firstSentenceMs text=\"$sentence\"")
+                            }
+                            spokenSentences.add(sentence)
+                            onSpeakSentence?.invoke(sentence, isFirst)
+                            updateStatus(
+                                AgentLoopStatus(
+                                    isRunning = true,
+                                    currentStep = 1,
+                                    maxSteps = 1,
+                                    goal = cleanGoal,
+                                    lastStepSummary = spokenSentences.joinToString(" "),
+                                    source = "Q&A"
+                                ),
+                                onStepUpdate
+                            )
+                        }
+                    }
+                    if (spokenSentences.size >= 2) {
+                        throw StreamCompleteLimitException()
+                    }
+                }
+            }
+        } catch (_: StreamCompleteLimitException) {
+            // Reached max 2 short sentences cleanly
+        } catch (e: TimeoutCancellationException) {
+            val totalMs = SystemClock.elapsedRealtime() - commandStartMs
+            val msg = "Timed out after 8 seconds (cancelled, no auto-retry)."
+            val snap = CommandTimingSnapshot(
+                speechMs = speechElapsedMs,
+                aiMs = SystemClock.elapsedRealtime() - streamStart,
+                actionMs = 0L,
+                totalMs = totalMs,
+                source = "Q&A",
+                summary = msg,
+                isError = true
+            )
+            _timings.value = snap
+            Log.e(PERF_TAG, "qa_timeout ${snap.formatCompact()}", e)
+            ElectronTouchAccessibilityService.recordLog("Q&A", "TIMEOUT", "$msg • ${snap.formatCompact()}")
+            updateStatus(
+                AgentLoopStatus(isRunning = false, goal = cleanGoal, lastStepSummary = msg, source = "Q&A", totalMs = totalMs, timing = snap, errorMessage = msg),
+                onStepUpdate
+            )
+            return DeviceAgentRunResult(msg, 0, false, false, usedAi = true, usedStreamingQa = true, totalMs = totalMs, timing = snap, errorMessage = msg)
+        } catch (e: CancellationException) {
+            if (isPreemptedOrStopped(myRunId, initialStopVersion)) {
+                return buildStoppedResult(cleanGoal, 0, usedAi = true, commandStartMs, emptyList(), emptyList(), onStepUpdate)
+            }
+            throw e
+        } catch (e: Exception) {
+            val totalMs = SystemClock.elapsedRealtime() - commandStartMs
+            val (code, userMsg) = classifyGeminiError(e)
+            val snap = CommandTimingSnapshot(
+                speechMs = speechElapsedMs,
+                aiMs = SystemClock.elapsedRealtime() - streamStart,
+                actionMs = 0L,
+                totalMs = totalMs,
+                source = "Q&A",
+                summary = userMsg,
+                isError = true
+            )
+            _timings.value = snap
+            Log.e(PERF_TAG, "qa_error code=$code ${snap.formatCompact()} raw=${e.message}", e)
+            ElectronTouchAccessibilityService.recordLog("Q&A", code, "$userMsg • ${snap.formatCompact()}")
+            updateStatus(
+                AgentLoopStatus(isRunning = false, goal = cleanGoal, lastStepSummary = userMsg, source = "Q&A", totalMs = totalMs, timing = snap, errorMessage = userMsg),
+                onStepUpdate
+            )
+            return DeviceAgentRunResult(userMsg, 0, false, false, usedAi = true, usedStreamingQa = true, totalMs = totalMs, timing = snap, errorMessage = userMsg)
+        }
+
+        // Flush any remaining partial tail as sentence #1 or #2
+        if (spokenSentences.size < 2) {
+            val tail = cleanSpokenSentence(rawBuffer.toString())
+            if (tail.isNotBlank()) {
+                val isFirst = spokenSentences.isEmpty()
+                if (isFirst) firstSentenceMs = SystemClock.elapsedRealtime() - streamStart
+                spokenSentences.add(tail)
+                onSpeakSentence?.invoke(tail, isFirst)
+            }
+        }
+
+        val finalAnswer = spokenSentences.take(2).joinToString(" ").ifBlank { "I could not generate an answer." }
+        val streamTotalMs = SystemClock.elapsedRealtime() - streamStart
+        val totalMs = SystemClock.elapsedRealtime() - commandStartMs
+        val snap = CommandTimingSnapshot(
+            speechMs = speechElapsedMs,
+            aiMs = if (firstSentenceMs > 0L) firstSentenceMs else streamTotalMs,
+            actionMs = 0L,
+            totalMs = totalMs,
+            source = "Q&A",
+            summary = finalAnswer
+        )
+        _timings.value = snap
+        Log.d(PERF_TAG, "command_complete source=Q&A firstSentMs=$firstSentenceMs ${snap.formatCompact()}")
+        ElectronTouchAccessibilityService.recordLog("Q&A", "OK", "${snap.formatCompact()} • $finalAnswer")
+        updateStatus(
+            AgentLoopStatus(
+                isRunning = false,
+                currentStep = 1,
+                maxSteps = 1,
+                goal = cleanGoal,
+                lastStepSummary = "$finalAnswer (${snap.formatCompact()})",
+                source = "Q&A",
+                totalMs = totalMs,
+                timing = snap
+            ),
+            onStepUpdate
+        )
+        return DeviceAgentRunResult(
+            finalMessage = finalAnswer,
+            stepsExecuted = 0,
+            stoppedByUser = false,
+            reachedStepLimit = false,
+            usedAi = true,
+            usedStreamingQa = true,
+            totalMs = totalMs,
+            timing = snap
+        )
+    }
+
+    private class StreamCompleteLimitException : CancellationException("Max 2 sentences reached")
+
+    private fun isQuestionPrompt(raw: String): Boolean {
+        val lower = raw.trim().lowercase()
+        if (lower.isEmpty()) return false
+        val actionVerbs = listOf(
+            "open ", "launch ", "scroll", "swipe", "tap ", "click ", "press ", "type ",
+            "kholo", "khol ", "neeche", "niche", "upar", "oopar", "band karo", "close app",
+            "back", "peeche", "home", "recents", "alarm", "timer", "volume", "settings",
+            "whatsapp", "sms", "email", "likho", "bhejo", "खोलो", "स्क्रॉल", "नीचे", "ऊपर", "लिखो", "टैप"
+        )
+        if (actionVerbs.any { lower.contains(it) }) return false
+        val questionSignals = listOf(
+            "?", "what ", "who ", "where ", "when ", "why ", "how ", "which ",
+            "explain ", "define ", "tell me ", "meaning of ", "is it ", "can you explain",
+            "kya ", "kaun ", "kab ", "kahan ", "kyun ", "kaise ", "batao ", "bataiye ",
+            "क्या", "कौन", "कब", "कहाँ", "क्यों", "कैसे", "बताओ"
+        )
+        return questionSignals.any { lower.contains(it) }
+    }
+
+    private fun findSentenceBreakIndex(text: String): Int {
+        for (i in text.indices) {
+            val ch = text[i]
+            if (ch == '.' || ch == '!' || ch == '?' || ch == '।' || ch == '\n') {
+                // Avoid splitting abbreviations or decimal numbers like "3.5"
+                if (ch == '.' && i > 0 && i < text.lastIndex && text[i - 1].isDigit() && text[i + 1].isDigit()) {
+                    continue
+                }
+                if (i >= 4) return i
+            }
+        }
+        return -1
+    }
+
+    private fun cleanSpokenSentence(raw: String): String {
+        return raw
+            .replace(Regex("[*#`_~]+"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(180)
+    }
+
+    private fun limitToMaxTwoSentences(text: String?, fallback: String): String {
+        val cleaned = cleanSpokenSentence(text.orEmpty())
+        if (cleaned.isEmpty()) return fallback
+        val sentences = cleaned.split(Regex("(?<=[.!?।])\\s+")).filter { it.isNotBlank() }
+        return sentences.take(2).joinToString(" ").ifBlank { fallback }
     }
 
     private suspend fun executeLocalFastCommand(
@@ -851,11 +1188,21 @@ object GeminiDeviceAgent {
             is FastLocalCommandMatcher.LocalMatch.OpenApp ->
                 AgentToolAction("app.open", "Open ${localMatch.appName}", mapOf("name" to localMatch.appName))
             is FastLocalCommandMatcher.LocalMatch.Scroll ->
-                AgentToolAction("screen.scroll", "Scroll ${localMatch.direction}", mapOf("direction" to localMatch.direction, "count" to "1", "amount" to "normal"))
+                AgentToolAction(
+                    "screen.scroll",
+                    "Scroll ${localMatch.direction}",
+                    mapOf(
+                        "direction" to localMatch.direction,
+                        "count" to localMatch.count.toString(),
+                        "amount" to localMatch.amount
+                    )
+                )
             is FastLocalCommandMatcher.LocalMatch.Navigate ->
                 AgentToolAction("screen.navigate", "Navigate ${localMatch.action}", mapOf("action" to localMatch.action))
             is FastLocalCommandMatcher.LocalMatch.TypeText ->
                 AgentToolAction("keyboard.type", "Type Text", mapOf("text" to localMatch.text, "submit" to "false"))
+            is FastLocalCommandMatcher.LocalMatch.CallContact ->
+                AgentToolAction("phone.call", "Call ${localMatch.target}", mapOf("name" to localMatch.target))
         }
 
         val actionStart = SystemClock.elapsedRealtime()
@@ -867,13 +1214,24 @@ object GeminiDeviceAgent {
             return buildStoppedResult(cleanGoal, 1, usedAi = false, commandStartMs, listOf(result), listOf(action), onStepUpdate)
         }
 
-        val speechTag = if (speechElapsedMs != null) " speech=${speechElapsedMs}ms" else ""
-        Log.d(PERF_TAG, "command_complete source=LOCAL tool=${action.tool} ok=${result.success} actionMs=$actionMs totalMs=$totalMs$speechTag")
         val oneLine = oneShortLine(result.detail)
+        val waitingForUserChoice = InstalledAppCache.pendingDisambiguation.value != null ||
+            ElectronTouchAccessibilityService.pendingConfirmation.value != null
+        val snap = CommandTimingSnapshot(
+            speechMs = speechElapsedMs ?: 0L,
+            aiMs = 0L,
+            actionMs = actionMs,
+            totalMs = totalMs,
+            source = "LOCAL",
+            summary = oneLine,
+            isError = !result.success && !waitingForUserChoice
+        )
+        _timings.value = snap
+        Log.d(PERF_TAG, "command_complete source=LOCAL tool=${action.tool} ok=${result.success} ${snap.formatCompact()}")
         ElectronTouchAccessibilityService.recordLog(
             "LOCAL",
             if (result.success) "OK" else "FAILED",
-            "$oneLine (${totalMs}ms)"
+            "$oneLine • ${snap.formatCompact()}"
         )
         updateStatus(
             AgentLoopStatus(
@@ -881,9 +1239,10 @@ object GeminiDeviceAgent {
                 currentStep = 1,
                 maxSteps = 1,
                 goal = cleanGoal,
-                lastStepSummary = "$oneLine (${totalMs}ms)",
+                lastStepSummary = "$oneLine (${snap.formatCompact()})",
                 source = "LOCAL",
                 totalMs = totalMs,
+                timing = snap,
                 errorMessage = if (result.success) null else oneLine
             ),
             onStepUpdate
@@ -895,6 +1254,7 @@ object GeminiDeviceAgent {
             reachedStepLimit = false,
             usedAi = false,
             totalMs = totalMs,
+            timing = snap,
             errorMessage = if (result.success) null else oneLine,
             toolResults = listOf(result),
             executedActions = listOf(action)
@@ -953,18 +1313,20 @@ object GeminiDeviceAgent {
     }
 
     private fun classifyGeminiError(e: Exception): Pair<String, String> {
-        val raw = e.message.orEmpty().lowercase()
+        val rawText = (e.localizedMessage ?: e.message ?: e::class.simpleName.orEmpty()).trim()
+        val lower = rawText.lowercase()
+        val detail = rawText.replace(Regex("\\s+"), " ").take(110)
         return when {
-            e is QuotaExceededException || Regex("\\b429\\b").containsMatchIn(raw) || "resource_exhausted" in raw || "quota" in raw ->
-                "429" to "Rate limit (429) hit. Wait a moment and try again."
-            "app check" in raw || "appcheck" in raw || Regex("\\b403\\b").containsMatchIn(raw) ->
-                "APP_CHECK" to "App Check error (403). Verify Firebase setup."
-            e is RequestTimeoutException || "timeout" in raw ->
-                "TIMEOUT" to "Gemini request timed out."
-            e is ServerException && Regex("\\b(503|504)\\b").containsMatchIn(raw) ->
-                "SERVER" to "Gemini server busy. Try again shortly."
+            e is QuotaExceededException || Regex("\\b429\\b").containsMatchIn(lower) || "resource_exhausted" in lower || "quota" in lower ->
+                "429" to "Rate limit (429): $detail"
+            "app check" in lower || "appcheck" in lower || Regex("\\b403\\b").containsMatchIn(lower) ->
+                "APP_CHECK" to "App Check error (403): $detail"
+            e is RequestTimeoutException || "timeout" in lower ->
+                "TIMEOUT" to "Request timed out (8s): $detail"
+            e is ServerException && Regex("\\b(503|504)\\b").containsMatchIn(lower) ->
+                "SERVER" to "Server error: $detail"
             else ->
-                "ERROR" to oneShortLine(e.localizedMessage, fallback = "Gemini request failed.")
+                "ERROR" to detail.ifBlank { "Gemini request failed." }
         }
     }
 

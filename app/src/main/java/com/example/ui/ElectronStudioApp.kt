@@ -36,6 +36,8 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -64,9 +66,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -83,22 +87,30 @@ import com.example.device.ElectronBackgroundService
 import com.example.device.ElectronLiveWallpaperService
 import com.example.device.ElectronScreenShareService
 import com.example.device.ElectronTouchAccessibilityService
+import com.example.device.InstalledAppCache
 import com.example.device.VoiceCommandParser
 import com.example.device.VoiceController
 import com.example.device.VoiceUiCommand
 import com.example.ui.components.AccessibilityOnboardingSheet
 import com.example.ui.components.AlwaysOnPermissionsSheet
+import com.example.ui.components.AppDisambiguationDialog
+import com.example.ui.components.AppsManagerModal
 import com.example.ui.components.ElectronLaunchIntro
 import com.example.ui.components.ElectronLiveCallFullOverlay
 import com.example.ui.components.ElectronLiveCallMiniBar
+import com.example.ui.components.PermissionHubSnapshot
+import com.example.ui.components.PermissionsHubModal
 import com.example.ui.components.SensitiveActionConfirmationDialog
 import com.example.ui.components.SpinningElectron3DLogo
+import com.example.ui.components.openAppDetailsSettings
+import com.example.ui.components.openOverlaySettings
 import com.example.ui.screens.AgentChatPane
 import com.example.ui.screens.PlannerNotesPane
 import com.example.ui.screens.WorkflowsPane
 import com.example.ui.screens.WorkspaceSidebarContent
 import com.example.ui.theme.AgentEmerald
 import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.ElectricInk
 import com.example.ui.theme.MonoBadgeStyle
 import com.example.ui.theme.StudioAmber
 import com.example.ui.theme.StudioCoral
@@ -146,6 +158,8 @@ fun ElectronStudioApp(
     val isAccessibilityServiceConnected by ElectronTouchAccessibilityService.isConnected.collectAsState()
     val isAccessibilityOverlayVisible by ElectronTouchAccessibilityService.isOverlayVisible.collectAsState()
     val accessibilityActionLog by ElectronTouchAccessibilityService.actionLog.collectAsState()
+    val isAssistantServiceRunning by com.example.device.ElectronAssistantService.isRunning.collectAsState()
+    val lastCommandTiming by ElectronTouchAccessibilityService.lastTiming.collectAsState()
     val geminiAgentStatus by com.example.ai.GeminiDeviceAgent.status.collectAsState()
     val pendingRetryStep by com.example.ai.GeminiDeviceAgent.pendingRetry.collectAsState()
     val pendingSensitiveConfirmation by ElectronTouchAccessibilityService.pendingConfirmation.collectAsState()
@@ -164,6 +178,11 @@ fun ElectronStudioApp(
     var showWorkflowPicker by remember { mutableStateOf(false) }
     var showPermissionsHub by remember { mutableStateOf(false) }
     var showAccessibilityDisclosure by remember { mutableStateOf(false) }
+    var showAppsModal by remember { mutableStateOf(false) }
+    var showPermissionsModal by remember { mutableStateOf(false) }
+    val cachedApps by InstalledAppCache.appsFlow.collectAsStateWithLifecycle()
+    val pendingAppDisambiguation by InstalledAppCache.pendingDisambiguation.collectAsStateWithLifecycle()
+    var permHubSnapshot by remember { mutableStateOf(PermissionHubSnapshot.read(context)) }
     var isLiveCallExpanded by remember { mutableStateOf(false) }
     var hasAccessibilityEnabled by remember {
         mutableStateOf(ElectronTouchAccessibilityService.isEnabled(context))
@@ -272,11 +291,31 @@ fun ElectronStudioApp(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasAudioPermission = granted
+        permHubSnapshot = PermissionHubSnapshot.read(context)
         if (!granted) {
             scope.launch {
                 snackbarHostState.showSnackbar(context.getString(R.string.permission_audio_denied))
             }
         }
+    }
+
+    val singleNotifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasNotificationPermission = granted || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+        permHubSnapshot = PermissionHubSnapshot.read(context)
+    }
+
+    val contactsPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        permHubSnapshot = PermissionHubSnapshot.read(context)
+    }
+
+    val phonePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        permHubSnapshot = PermissionHubSnapshot.read(context)
     }
 
     var pendingBgVoiceConfirm by remember { mutableStateOf(false) }
@@ -818,9 +857,11 @@ fun ElectronStudioApp(
     }
 
     DisposableEffect(lifecycleOwner) {
+        InstalledAppCache.registerPackageReceiver(context)
+        scope.launch { InstalledAppCache.warmUpAsync(context) }
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> {
+                Lifecycle.Event.ON_START, Lifecycle.Event.ON_RESUME -> {
                     isAppInForeground = true
                     hasAudioPermission = ContextCompat.checkSelfPermission(
                         context,
@@ -832,12 +873,15 @@ fun ElectronStudioApp(
                             Manifest.permission.POST_NOTIFICATIONS
                         ) == PackageManager.PERMISSION_GRANTED
                     hasAccessibilityEnabled = ElectronTouchAccessibilityService.isEnabled(context)
+                    permHubSnapshot = PermissionHubSnapshot.read(context)
 
-                    // No auto-permission popups and NO hidden front-camera capture on app open!
-                    if (skipNextReturnGreeting || ElectronBackgroundService.isRunning.value) {
-                        skipNextReturnGreeting = false
-                    } else {
-                        viewModel.requestDynamicEntryGreeting(frontCameraFrame = null, force = false)
+                    if (event == Lifecycle.Event.ON_START) {
+                        // No auto-permission popups and NO hidden front-camera capture on app open!
+                        if (skipNextReturnGreeting || ElectronBackgroundService.isRunning.value) {
+                            skipNextReturnGreeting = false
+                        } else {
+                            viewModel.requestDynamicEntryGreeting(frontCameraFrame = null, force = false)
+                        }
                     }
                 }
 
@@ -852,7 +896,10 @@ fun ElectronStudioApp(
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            InstalledAppCache.unregisterPackageReceiver(context)
+        }
     }
 
     LaunchedEffect(voiceState.statusNotice) {
@@ -1014,6 +1061,83 @@ fun ElectronStudioApp(
                         },
                         onEndCall = { disableBackgroundMode(false) }
                     )
+                }
+                // Dedicated "Start assistant" bar + live Speech/AI/Action/Total timing line
+                val toggleAssistantAction: () -> Unit = {
+                    if (isAssistantServiceRunning) {
+                        com.example.device.ElectronAssistantService.stop(context)
+                        scope.launch { snackbarHostState.showSnackbar("Assistant stopped") }
+                    } else if (!hasAudioPermission) {
+                        scope.launch {
+                            snackbarHostState.showSnackbar("Grant Microphone permission first, then tap Start assistant.")
+                        }
+                        showPermissionsHub = true
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission) {
+                        showPermissionsHub = true
+                        scope.launch {
+                            snackbarHostState.showSnackbar("Allow Notifications so the Stop control stays visible.")
+                        }
+                    } else {
+                        val ok = com.example.device.ElectronAssistantService.start(context)
+                        scope.launch {
+                            snackbarHostState.showSnackbar(
+                                if (ok) "Assistant ready — tap floating mic to speak."
+                                else "Open app and grant Microphone permission to start."
+                            )
+                        }
+                    }
+                }
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (isAssistantServiceRunning) {
+                                    "Assistant ready • tap floating mic"
+                                } else {
+                                    "Assistant service off"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isAssistantServiceRunning) AgentEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = lastCommandTiming.formatCompact(),
+                                style = MonoBadgeStyle,
+                                color = if (lastCommandTiming.isError) StudioCoral else ElectricCyan,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Button(
+                            onClick = toggleAssistantAction,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (isAssistantServiceRunning) StudioCoral else AgentEmerald,
+                                contentColor = if (isAssistantServiceRunning) Color.White else ElectricInk
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("main_start_assistant_button")
+                        ) {
+                            Text(
+                                text = if (isAssistantServiceRunning) "Stop" else "Start assistant",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
+                    }
                 }
                 Box(
                     modifier = Modifier
@@ -1189,8 +1313,20 @@ fun ElectronStudioApp(
             AccessibilityOnboardingSheet(
                 isServiceEnabled = isAccessibilityServiceConnected || hasAccessibilityEnabled,
                 isOverlayVisible = isAccessibilityOverlayVisible,
+                isAssistantRunning = isAssistantServiceRunning,
                 actionLog = accessibilityActionLog,
                 agentLoopStatus = geminiAgentStatus,
+                appCount = cachedApps.size,
+                permissionsGrantedCount = permHubSnapshot.grantedCount,
+                permissionsTotalCount = permHubSnapshot.totalCount,
+                onOpenApps = {
+                    scope.launch { InstalledAppCache.refreshAsync(context) }
+                    showAppsModal = true
+                },
+                onOpenPermissions = {
+                    permHubSnapshot = PermissionHubSnapshot.read(context)
+                    showPermissionsModal = true
+                },
                 onOpenAccessibilitySettings = {
                     skipNextReturnGreeting = true
                     val opened = ElectronTouchAccessibilityService.openAccessibilitySettings(context)
@@ -1204,18 +1340,112 @@ fun ElectronStudioApp(
                     val shown = ElectronTouchAccessibilityService.toggleFloatingPanel()
                     scope.launch {
                         snackbarHostState.showSnackbar(
-                            if (shown) "Floating Control Panel ON" else "Floating Control Panel OFF"
+                            if (shown) "Floating Edge Button ON" else "Floating Edge Button OFF"
                         )
                     }
                 },
+                onToggleAssistantService = {
+                    if (isAssistantServiceRunning) {
+                        com.example.device.ElectronAssistantService.stop(context)
+                        scope.launch { snackbarHostState.showSnackbar("Assistant stopped") }
+                    } else if (!hasAudioPermission) {
+                        showPermissionsHub = true
+                        scope.launch { snackbarHostState.showSnackbar("Grant Microphone permission first.") }
+                    } else {
+                        val ok = com.example.device.ElectronAssistantService.start(context)
+                        scope.launch {
+                            snackbarHostState.showSnackbar(
+                                if (ok) "Assistant ready — tap floating mic to speak." else "Could not start assistant."
+                            )
+                        }
+                    }
+                },
                 onStopAllActions = {
-                    com.example.ai.GeminiDeviceAgent.stop()
+                    ElectronTouchAccessibilityService.stopAllAssistantWork()
                     scope.launch { snackbarHostState.showSnackbar("All actions stopped") }
                 },
                 onClearLog = {
                     ElectronTouchAccessibilityService.clearActionLog()
                 },
                 onDismiss = { showAccessibilityDisclosure = false }
+            )
+        }
+
+        if (showAppsModal) {
+            AppsManagerModal(
+                apps = cachedApps,
+                onRefreshApps = {
+                    scope.launch {
+                        val list = InstalledAppCache.refreshAsync(context)
+                        snackbarHostState.showSnackbar("Refreshed ${list.size} apps")
+                    }
+                },
+                onTestOpenApp = { entry ->
+                    scope.launch {
+                        val (_, detail) = ElectronTouchAccessibilityService.openAppReliably(context, entry)
+                        snackbarHostState.showSnackbar(detail)
+                    }
+                },
+                onSaveNicknames = { pkg, nicknames ->
+                    InstalledAppCache.setNicknames(context, pkg, nicknames)
+                    scope.launch {
+                        snackbarHostState.showSnackbar(
+                            if (nicknames.isEmpty()) "Nicknames cleared" else "Saved nickname(s)"
+                        )
+                    }
+                },
+                onDismiss = { showAppsModal = false }
+            )
+        }
+
+        if (showPermissionsModal) {
+            PermissionsHubModal(
+                snapshot = permHubSnapshot,
+                onOpenAccessibilitySettings = {
+                    skipNextReturnGreeting = true
+                    ElectronTouchAccessibilityService.openAccessibilitySettings(context)
+                },
+                onRequestMicrophone = {
+                    skipNextReturnGreeting = true
+                    singleMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                },
+                onRequestNotifications = {
+                    skipNextReturnGreeting = true
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        singleNotifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        openAppDetailsSettings(context)
+                    }
+                },
+                onOpenOverlaySettings = {
+                    skipNextReturnGreeting = true
+                    openOverlaySettings(context)
+                },
+                onRequestContacts = {
+                    skipNextReturnGreeting = true
+                    contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+                },
+                onRequestPhone = {
+                    skipNextReturnGreeting = true
+                    phonePermissionLauncher.launch(Manifest.permission.CALL_PHONE)
+                },
+                onOpenAppSettings = {
+                    skipNextReturnGreeting = true
+                    openAppDetailsSettings(context)
+                },
+                onDismiss = { showPermissionsModal = false }
+            )
+        }
+
+        pendingAppDisambiguation?.let { pending ->
+            AppDisambiguationDialog(
+                pending = pending,
+                onSelectApp = { entry ->
+                    ElectronTouchAccessibilityService.resolvePendingAppChoice(context, entry)
+                },
+                onCancel = {
+                    ElectronTouchAccessibilityService.cancelPendingAppChoice()
+                }
             )
         }
 

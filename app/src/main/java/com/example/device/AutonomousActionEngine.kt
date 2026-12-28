@@ -1,19 +1,23 @@
 package com.example.device
 
+import android.Manifest
 import android.app.DownloadManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.SystemClock
 import android.provider.AlarmClock
+import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Log
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -580,42 +584,34 @@ object AutonomousActionEngine {
         }
     }
 
-    private fun executeOpenApp(context: Context, action: AgentToolAction): ToolExecutionResult {
+    private suspend fun executeOpenApp(context: Context, action: AgentToolAction): ToolExecutionResult {
         val rawAppName = (action.params["app"] ?: action.params["name"] ?: "").trim()
         if (rawAppName.isBlank()) {
             return ToolExecutionResult(action.tool, action.label, ToolExecutionStatus.FAILED, "Which app should I open?")
         }
 
-        // Strict cached exact-name or known English/Hinglish/Hindi alias lookup ONLY.
-        // Zero fuzzy guesses and zero browser fallback (confirmed user preference).
+        // Strict cached matching: nickname -> exact -> alias -> unique partial match -> top 3 picker.
+        // Zero blind guesses and zero browser fallback.
         return when (val match = InstalledAppCache.resolveStrict(context, rawAppName)) {
             is StrictAppMatchResult.Found -> {
-                val launchIntent = context.packageManager.getLaunchIntentForPackage(match.entry.packageName)
-                if (launchIntent == null) {
-                    ToolExecutionResult(
-                        tool = action.tool,
-                        label = action.label,
-                        status = ToolExecutionStatus.FAILED,
-                        detail = "${match.entry.displayLabel} cannot be launched on this device."
-                    )
-                } else {
-                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
-                    launchVerified(
-                        context,
-                        launchIntent,
-                        action,
-                        ToolExecutionStatus.COMPLETED,
-                        "Opened ${match.entry.displayLabel}"
-                    )
-                }
-            }
-            is StrictAppMatchResult.Ambiguous -> {
-                val names = match.options.take(4).joinToString(", ") { it.displayLabel }
+                val (ok, detail) = ElectronTouchAccessibilityService.openAppReliably(context, match.entry)
                 ToolExecutionResult(
                     tool = action.tool,
                     label = action.label,
-                    status = ToolExecutionStatus.FAILED,
-                    detail = "Found multiple apps for \"$rawAppName\": $names. Which one should I open?"
+                    status = if (ok) ToolExecutionStatus.COMPLETED else ToolExecutionStatus.FAILED,
+                    detail = detail
+                )
+            }
+            is StrictAppMatchResult.Ambiguous -> {
+                val top3 = match.options.take(InstalledAppCache.MAX_DISAMBIGUATION_CHOICES)
+                InstalledAppCache.publishDisambiguation(query = rawAppName, options = top3)
+                val names = top3.joinToString(", ") { it.displayLabel }
+                ElectronTouchAccessibilityService.recordLog("Open App", "ASK", "Multiple matches for \"$rawAppName\": $names")
+                ToolExecutionResult(
+                    tool = action.tool,
+                    label = action.label,
+                    status = ToolExecutionStatus.CONFIRMATION_REQUIRED,
+                    detail = "Multiple apps match \"$rawAppName\": $names. Tap one to save as nickname & open."
                 )
             }
             is StrictAppMatchResult.NotFound -> {
@@ -623,7 +619,7 @@ object AutonomousActionEngine {
                     tool = action.tool,
                     label = action.label,
                     status = ToolExecutionStatus.FAILED,
-                    detail = "Couldn't find \"$rawAppName\" installed. Say the exact app name."
+                    detail = "Couldn't find \"$rawAppName\" installed. Check the Apps screen or add a nickname."
                 )
             }
         }
@@ -719,16 +715,121 @@ object AutonomousActionEngine {
     }
 
     private fun executeDialPhone(context: Context, action: AgentToolAction): ToolExecutionResult {
-        val rawNumber = (action.params["phone"] ?: action.params["number"] ?: "").trim()
-        val sanitized = rawNumber.replace(Regex("[^+0-9*#]"), "")
-        val uri = if (sanitized.isNotBlank()) Uri.parse("tel:$sanitized") else Uri.parse("tel:")
-        val intent = Intent(Intent.ACTION_DIAL, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        val detail = if (sanitized.isNotBlank()) {
-            "Dialer ready with $sanitized — tap Call to confirm."
+        val rawTarget = (action.params["phone"] ?: action.params["number"] ?: action.params["name"] ?: "").trim()
+        val hasLetters = rawTarget.any { it.isLetter() }
+        val sanitizedDigits = rawTarget.replace(Regex("[^+0-9*#]"), "")
+
+        val (displayName, numberToCall) = if (hasLetters) {
+            val hasContactsPerm = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_CONTACTS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasContactsPerm) {
+                return ToolExecutionResult(
+                    tool = action.tool,
+                    label = action.label,
+                    status = ToolExecutionStatus.PERMISSION_REQUIRED,
+                    detail = "Grant Contacts permission in Permissions to call \"$rawTarget\" by name."
+                )
+            }
+            val matches = lookupContactsByName(context, rawTarget)
+            when {
+                matches.isEmpty() -> {
+                    return ToolExecutionResult(
+                        tool = action.tool,
+                        label = action.label,
+                        status = ToolExecutionStatus.FAILED,
+                        detail = "No contact named \"$rawTarget\" found."
+                    )
+                }
+                matches.size > 1 -> {
+                    val names = matches.take(3).joinToString(", ") { "${it.first} (${it.second})" }
+                    return ToolExecutionResult(
+                        tool = action.tool,
+                        label = action.label,
+                        status = ToolExecutionStatus.FAILED,
+                        detail = "Multiple contacts match \"$rawTarget\": $names. Say the full name."
+                    )
+                }
+                else -> matches.first()
+            }
         } else {
-            "Opened Phone Dialer — enter or select number to call."
+            sanitizedDigits to sanitizedDigits
         }
-        return launchVerified(context, intent, action, ToolExecutionStatus.CONFIRMATION_REQUIRED, detail)
+
+        if (numberToCall.isBlank()) {
+            val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            return launchVerified(context, intent, action, ToolExecutionStatus.CONFIRMATION_REQUIRED, "Opened Phone Dialer.")
+        }
+
+        val hasCallPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CALL_PHONE
+        ) == PackageManager.PERMISSION_GRANTED
+
+        // Always require explicit confirmation before placing a phone call
+        ElectronTouchAccessibilityService.requestConfirmation(
+            title = "Confirm Phone Call",
+            detail = if (hasCallPerm) {
+                "Call $displayName ($numberToCall)?"
+            } else {
+                "Open Dialer with $displayName ($numberToCall)? (Enable Phone permission for direct call)"
+            },
+            actionName = "Call $displayName"
+        ) {
+            val callAction = if (hasCallPerm) Intent.ACTION_CALL else Intent.ACTION_DIAL
+            val intent = Intent(callAction, Uri.parse("tel:$numberToCall"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try {
+                context.applicationContext.startActivity(intent)
+                if (hasCallPerm) true to "Calling $displayName ($numberToCall)"
+                else true to "Dialer opened for $displayName ($numberToCall)"
+            } catch (e: Exception) {
+                false to "Call failed: ${e.localizedMessage ?: "Permission or dialer error"}"
+            }
+        }
+        return ToolExecutionResult(
+            tool = action.tool,
+            label = action.label,
+            status = ToolExecutionStatus.CONFIRMATION_REQUIRED,
+            detail = "Confirm before calling $displayName ($numberToCall)."
+        )
+    }
+
+    private fun lookupContactsByName(context: Context, query: String): List<Pair<String, String>> {
+        val normQuery = InstalledAppCache.normalizeText(query)
+        if (normQuery.isBlank()) return emptyList()
+        val results = LinkedHashMap<String, Pair<String, String>>()
+        try {
+            val projection = arrayOf(
+                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                ContactsContract.CommonDataKinds.Phone.NUMBER
+            )
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                projection,
+                null,
+                null,
+                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
+            )?.use { cursor ->
+                val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                while (cursor.moveToNext()) {
+                    val name = if (nameIdx >= 0) cursor.getString(nameIdx)?.trim().orEmpty() else ""
+                    val rawNum = if (numIdx >= 0) cursor.getString(numIdx)?.trim().orEmpty() else ""
+                    val num = rawNum.replace(Regex("[^+0-9*#]"), "")
+                    if (name.isEmpty() || num.isEmpty()) continue
+                    val normName = InstalledAppCache.normalizeText(name)
+                    if (normName == normQuery || normName.contains(normQuery)) {
+                        results.putIfAbsent("$normName|$num", name to num)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        val exact = results.values.filter { InstalledAppCache.normalizeText(it.first) == normQuery }
+        return if (exact.isNotEmpty()) exact else results.values.toList()
     }
 
     private fun executeComposeSms(context: Context, action: AgentToolAction): ToolExecutionResult {

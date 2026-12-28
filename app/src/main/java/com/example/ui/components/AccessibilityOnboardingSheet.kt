@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteSweep
@@ -25,6 +26,7 @@ import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.AlertDialog
@@ -70,10 +72,17 @@ import com.example.ui.theme.StudioHairline
 fun AccessibilityOnboardingSheet(
     isServiceEnabled: Boolean,
     isOverlayVisible: Boolean,
+    isAssistantRunning: Boolean = false,
     actionLog: List<AccessibilityLogEntry>,
     agentLoopStatus: AgentLoopStatus = AgentLoopStatus(),
+    appCount: Int = 0,
+    permissionsGrantedCount: Int = 0,
+    permissionsTotalCount: Int = 6,
+    onOpenApps: () -> Unit = {},
+    onOpenPermissions: () -> Unit = {},
     onOpenAccessibilitySettings: () -> Unit,
     onToggleFloatingPanel: () -> Unit,
+    onToggleAssistantService: () -> Unit = {},
     onStopAllActions: () -> Unit,
     onClearLog: () -> Unit,
     onDismiss: () -> Unit
@@ -208,6 +217,59 @@ fun AccessibilityOnboardingSheet(
                 }
             }
 
+            // Full-screen modals launcher row: Apps & Permissions
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onOpenApps,
+                    border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.55f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = ElectricCyan),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("onboarding_open_apps_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Apps,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Apps ($appCount)", fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = onOpenPermissions,
+                    border = BorderStroke(
+                        1.dp,
+                        if (permissionsGrantedCount == permissionsTotalCount) AgentEmerald.copy(alpha = 0.6f)
+                        else StudioAmber.copy(alpha = 0.6f)
+                    ),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = if (permissionsGrantedCount == permissionsTotalCount) AgentEmerald else StudioAmber
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("onboarding_open_permissions_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Shield,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "Perms $permissionsGrantedCount/$permissionsTotalCount",
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                }
+            }
+
             // Floating Control Panel toggle (TYPE_ACCESSIBILITY_OVERLAY)
             Surface(
                 shape = RoundedCornerShape(14.dp),
@@ -262,6 +324,51 @@ fun AccessibilityOnboardingSheet(
                 }
             }
 
+            // Start assistant foreground service button (microphone FGS; listens only on floating mic tap)
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(
+                    1.dp,
+                    if (isAssistantRunning) AgentEmerald.copy(alpha = 0.65f) else StudioHairline
+                )
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = if (isAssistantRunning) "Assistant Ready (Tap floating mic)" else "Background Assistant Service",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Starts a foreground microphone service with a Stop notification. Never listens automatically — only when you tap the floating mic.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Button(
+                        onClick = onToggleAssistantService,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (isAssistantRunning) StudioCoral else AgentEmerald,
+                            contentColor = if (isAssistantRunning) Color.White else ElectricInk
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("onboarding_start_assistant_button")
+                    ) {
+                        Text(
+                            text = if (isAssistantRunning) "Stop assistant" else "Start assistant",
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
             // Live Gemini AI Step Status & Emergency STOP button
             if (agentLoopStatus.isRunning || agentLoopStatus.lastStepSummary.isNotBlank()) {
                 Surface(
@@ -310,6 +417,13 @@ fun AccessibilityOnboardingSheet(
                                 text = agentLoopStatus.lastStepSummary,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (agentLoopStatus.errorMessage != null) StudioCoral else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (agentLoopStatus.timing.totalMs > 0L || agentLoopStatus.timing.aiMs > 0L || agentLoopStatus.timing.actionMs > 0L) {
+                            Text(
+                                text = agentLoopStatus.timing.formatCompact(),
+                                style = MonoBadgeStyle,
+                                color = if (agentLoopStatus.timing.isError) StudioCoral else ElectricCyan
                             )
                         }
                     }

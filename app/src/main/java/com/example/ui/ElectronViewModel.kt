@@ -369,9 +369,7 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
         activeChatJob = null
         activeActionJob?.cancel()
         activeActionJob = null
-        if (com.example.ai.GeminiDeviceAgent.status.value.isRunning) {
-            com.example.ai.GeminiDeviceAgent.stop()
-        }
+        com.example.device.ElectronTouchAccessibilityService.stopAllAssistantWork()
         _isExecutingActions.value = false
         if (_streamState.value is AgentStreamState.Thinking || _streamState.value is AgentStreamState.Streaming) {
             _streamState.value = AgentStreamState.Idle
@@ -382,29 +380,28 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun dismissPendingDeviceRetry() {
-        com.example.ai.GeminiDeviceAgent.dismissPendingRetry()
+        com.example.device.ElectronTouchAccessibilityService.dismissPendingAssistantRetry()
     }
 
     fun retryPendingDeviceStep() {
         activeChatJob?.cancel()
         activeChatJob = viewModelScope.launch {
-            val appContext = getApplication<Application>().applicationContext
             _isExecutingActions.value = true
             _streamState.value = AgentStreamState.Streaming("Retrying failed step…")
             try {
-                val res = com.example.ai.GeminiDeviceAgent.approveAndRetryPending(
-                    context = appContext,
-                    honorific = _currentHonorific.value,
-                    callbacks = jarvisCallbacks,
-                    onStepUpdate = { status ->
-                        val preview = if (status.currentStep > 0) {
-                            "Step ${status.currentStep}/${status.maxSteps}: ${status.lastStepSummary}"
-                        } else {
-                            status.lastStepSummary.ifBlank { "Retrying…" }
-                        }
-                        _streamState.value = AgentStreamState.Streaming(preview)
+                val res = if (com.example.device.ElectronTouchAccessibilityService.isConnected.value) {
+                    val deferred = kotlinx.coroutines.CompletableDeferred<com.example.ai.DeviceAgentRunResult?>()
+                    val started = com.example.device.ElectronTouchAccessibilityService.retryPendingAssistantStep { outcome ->
+                        deferred.complete(outcome)
                     }
-                ) ?: return@launch
+                    if (!started) null else deferred.await()
+                } else {
+                    com.example.ai.GeminiDeviceAgent.approveAndRetryPending(
+                        context = getApplication<Application>().applicationContext,
+                        honorific = _currentHonorific.value,
+                        callbacks = jarvisCallbacks
+                    )
+                } ?: return@launch
 
                 val sessionId = _activeSessionId.value ?: workspaceRepository.createSession(
                     title = "Retry Action",
@@ -414,18 +411,19 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
                 val actionBlocks = res.executedActions.joinToString("\n") { act ->
                     "```action\n{\"tool\":\"${act.tool}\",\"label\":\"${act.label.replace("\"", "'")}\"}\n```"
                 }
-                val fullReply = if (actionBlocks.isNotBlank()) "${res.finalMessage}\n$actionBlocks" else res.finalMessage
+                val timingLine = res.timing.formatCompact()
+                val fullReply = buildString {
+                    append(res.finalMessage)
+                    append("\n").append(timingLine)
+                    if (actionBlocks.isNotBlank()) append("\n").append(actionBlocks)
+                }
                 val savedMsgId = workspaceRepository.addMessage(sessionId = sessionId, role = "agent", content = fullReply)
                 if (res.toolResults.isNotEmpty()) {
                     _actionResultsByMessageId.value = _actionResultsByMessageId.value + (savedMsgId to res.toolResults)
                 }
                 _streamState.value = if (res.errorMessage != null) {
-                    AgentStreamState.Error(
-                        message = res.errorMessage,
-                        retryPrompt = null
-                    )
+                    AgentStreamState.Error(message = res.errorMessage, retryPrompt = null)
                 } else {
-                    _events.tryEmit(WorkspaceEvent.SpeakQuick(res.finalMessage))
                     AgentStreamState.Idle
                 }
             } finally {
@@ -772,10 +770,9 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
         activeChatJob?.cancel()
         activeChatJob = viewModelScope.launch {
             if (attachedUri == null && attachedFile == null && ephemeralLiveFrame == null && promptText.isNotBlank()) {
-                // 1. Whole-command exact matcher runs in Kotlin with ZERO AI call (EN / Hinglish / Hindi script)
+                // 1. Whole-command exact matcher runs in Kotlin with ZERO AI call (delegated to AccessibilityService when ON)
                 val exactLocal = com.example.device.FastLocalCommandMatcher.matchExact(promptText)
                 if (exactLocal != null) {
-                    val appContext = getApplication<Application>().applicationContext
                     val sessionId = _activeSessionId.value ?: workspaceRepository.createSession(
                         title = promptText.take(36),
                         workflowTag = explicitWorkflowTag ?: "Quick Action"
@@ -783,19 +780,30 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
                     workspaceRepository.addMessage(sessionId = sessionId, role = "user", content = promptText)
                     _isExecutingActions.value = true
                     try {
-                        val agentResult = com.example.ai.GeminiDeviceAgent.runCommand(
-                            context = appContext,
-                            userCommand = promptText,
-                            honorific = _currentHonorific.value,
-                            callbacks = jarvisCallbacks
-                        )
+                        val handledByService = com.example.device.ElectronTouchAccessibilityService.isConnected.value
+                        val agentResult = if (handledByService) {
+                            val deferred = kotlinx.coroutines.CompletableDeferred<com.example.ai.DeviceAgentRunResult>()
+                            com.example.device.ElectronTouchAccessibilityService.submitAssistantCommand(
+                                rawCommand = promptText,
+                                speakReply = autoSpeak
+                            ) { res -> deferred.complete(res) }
+                            deferred.await()
+                        } else {
+                            com.example.ai.GeminiDeviceAgent.runCommand(
+                                context = getApplication<Application>().applicationContext,
+                                userCommand = promptText,
+                                honorific = _currentHonorific.value,
+                                callbacks = jarvisCallbacks
+                            )
+                        }
                         val actionBlocks = agentResult.executedActions.joinToString("\n") { act ->
                             "```action\n{\"tool\":\"${act.tool}\",\"label\":\"${act.label.replace("\"", "'")}\"}\n```"
                         }
-                        val fullReply = if (actionBlocks.isNotBlank()) {
-                            "${agentResult.finalMessage}\n$actionBlocks"
-                        } else {
-                            agentResult.finalMessage
+                        val timingLine = agentResult.timing.formatCompact()
+                        val fullReply = buildString {
+                            append(agentResult.finalMessage)
+                            append("\n").append(timingLine)
+                            if (actionBlocks.isNotBlank()) append("\n").append(actionBlocks)
                         }
                         val savedMsgId = workspaceRepository.addMessage(
                             sessionId = sessionId,
@@ -807,7 +815,7 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
                                 _actionResultsByMessageId.value + (savedMsgId to agentResult.toolResults)
                         }
                         _streamState.value = AgentStreamState.Idle
-                        if (autoSpeak) {
+                        if (autoSpeak && !handledByService) {
                             _events.tryEmit(WorkspaceEvent.SpeakQuick(agentResult.finalMessage))
                         }
                     } finally {
@@ -898,29 +906,40 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
                     workspaceRepository.addMessage(sessionId = sessionId, role = "user", content = promptText)
 
                     _isExecutingActions.value = true
-                    _streamState.value = AgentStreamState.Streaming("Reading screen…")
+                    _streamState.value = AgentStreamState.Streaming("Running in Accessibility Service…")
                     try {
-                        val agentResult = com.example.ai.GeminiDeviceAgent.runCommand(
-                            context = appContext,
-                            userCommand = promptText,
-                            honorific = _currentHonorific.value,
-                            callbacks = jarvisCallbacks,
-                            onStepUpdate = { status ->
-                                val preview = if (status.currentStep > 0) {
-                                    "Step ${status.currentStep}/${status.maxSteps}: ${status.lastStepSummary}"
-                                } else {
-                                    status.lastStepSummary.ifBlank { "Thinking…" }
+                        val handledByService = com.example.device.ElectronTouchAccessibilityService.isConnected.value
+                        val agentResult = if (handledByService) {
+                            val deferred = kotlinx.coroutines.CompletableDeferred<com.example.ai.DeviceAgentRunResult>()
+                            com.example.device.ElectronTouchAccessibilityService.submitAssistantCommand(
+                                rawCommand = promptText,
+                                speakReply = autoSpeak
+                            ) { res -> deferred.complete(res) }
+                            deferred.await()
+                        } else {
+                            com.example.ai.GeminiDeviceAgent.runCommand(
+                                context = appContext,
+                                userCommand = promptText,
+                                honorific = _currentHonorific.value,
+                                callbacks = jarvisCallbacks,
+                                onStepUpdate = { status ->
+                                    val preview = if (status.currentStep > 0) {
+                                        "Step ${status.currentStep}/${status.maxSteps}: ${status.lastStepSummary}"
+                                    } else {
+                                        status.lastStepSummary.ifBlank { "Thinking…" }
+                                    }
+                                    _streamState.value = AgentStreamState.Streaming(preview)
                                 }
-                                _streamState.value = AgentStreamState.Streaming(preview)
-                            }
-                        )
+                            )
+                        }
                         val actionBlocks = agentResult.executedActions.joinToString("\n") { act ->
                             "```action\n{\"tool\":\"${act.tool}\",\"label\":\"${act.label.replace("\"", "'")}\"}\n```"
                         }
-                        val fullReply = if (actionBlocks.isNotBlank()) {
-                            "${agentResult.finalMessage}\n$actionBlocks"
-                        } else {
-                            agentResult.finalMessage
+                        val timingLine = agentResult.timing.formatCompact()
+                        val fullReply = buildString {
+                            append(agentResult.finalMessage)
+                            append("\n").append(timingLine)
+                            if (actionBlocks.isNotBlank()) append("\n").append(actionBlocks)
                         }
                         val savedMsgId = workspaceRepository.addMessage(
                             sessionId = sessionId,

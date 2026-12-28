@@ -1,34 +1,56 @@
 package com.example.device
 
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 data class CachedAppEntry(
     val packageName: String,
     val displayLabel: String,
     val normalizedLabel: String,
-    val compactLabel: String
+    val compactLabel: String,
+    val nicknames: List<String> = emptyList()
+)
+
+data class PendingAppDisambiguation(
+    val query: String,
+    val options: List<CachedAppEntry>,
+    val remainingCommand: String? = null
 )
 
 sealed interface StrictAppMatchResult {
-    data class Found(val entry: CachedAppEntry) : StrictAppMatchResult
+    data class Found(val entry: CachedAppEntry, val matchSource: String = "exact") : StrictAppMatchResult
     data class Ambiguous(val query: String, val options: List<CachedAppEntry>) : StrictAppMatchResult
     data class NotFound(val query: String) : StrictAppMatchResult
 }
 
 /**
- * Startup-cached installed app index with strict exact-name & multilingual alias matching
- * (English, Hinglish, and Hindi script). Never guesses fuzzily and never falls back to a browser.
+ * Startup-cached installed app index with:
+ * - Dynamic reload via ACTION_PACKAGE_ADDED / REMOVED / REPLACED / CHANGED receiver
+ * - Persistent custom nicknames (via AppNicknameStore)
+ * - Strict matching order (ignoring case, spaces, punctuation):
+ *     1) Saved custom nickname
+ *     2) Exact app name or built-in English/Hinglish/Hindi alias
+ *     3) Partial name match if EXACTLY one app matches
+ *     4) Otherwise top-3 Ambiguous list for user tap (saving choice as persistent nickname)
+ * - Never guesses blindly and never falls back to a browser.
  */
 object InstalledAppCache {
     private const val TAG = "ElectronPerf"
+    const val MAX_DISAMBIGUATION_CHOICES = 3
 
     @Volatile
     private var cachedApps: List<CachedAppEntry> = emptyList()
@@ -40,8 +62,15 @@ object InstalledAppCache {
     private var lastLoadedAtMs: Long = 0L
 
     private val lock = Any()
+    private val receiverRefCount = AtomicInteger(0)
+    private var packageReceiver: BroadcastReceiver? = null
 
-    // Canonical alias groups: first entry is canonical key, followed by English/Hinglish/Hindi variants and known package IDs.
+    private val _appsFlow = MutableStateFlow<List<CachedAppEntry>>(emptyList())
+    val appsFlow: StateFlow<List<CachedAppEntry>> = _appsFlow.asStateFlow()
+
+    private val _pendingDisambiguation = MutableStateFlow<PendingAppDisambiguation?>(null)
+    val pendingDisambiguation: StateFlow<PendingAppDisambiguation?> = _pendingDisambiguation.asStateFlow()
+
     private data class AliasGroup(
         val canonical: String,
         val aliases: Set<String>,
@@ -230,10 +259,69 @@ object InstalledAppCache {
         loadAppsSync(context.applicationContext, forceRefresh = false)
     }
 
+    suspend fun refreshAsync(context: Context): List<CachedAppEntry> = withContext(Dispatchers.IO) {
+        loadAppsSync(context.applicationContext, forceRefresh = true)
+    }
+
+    fun registerPackageReceiver(context: Context) {
+        val appContext = context.applicationContext
+        synchronized(lock) {
+            receiverRefCount.incrementAndGet()
+            if (packageReceiver != null) return
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_PACKAGE_ADDED)
+                addAction(Intent.ACTION_PACKAGE_REMOVED)
+                addAction(Intent.ACTION_PACKAGE_REPLACED)
+                addAction(Intent.ACTION_PACKAGE_CHANGED)
+                addDataScheme("package")
+            }
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, intent: Intent?) {
+                    val action = intent?.action ?: return
+                    val pkg = intent.data?.schemeSpecificPart.orEmpty()
+                    Log.d(TAG, "package_broadcast action=$action pkg=$pkg")
+                    loadAppsSync(appContext, forceRefresh = true)
+                    ElectronTouchAccessibilityService.recordLog(
+                        "Apps",
+                        "SYNC",
+                        "Reloaded app list (${cachedApps.size} apps)"
+                    )
+                }
+            }
+            try {
+                ContextCompat.registerReceiver(
+                    appContext,
+                    receiver,
+                    filter,
+                    ContextCompat.RECEIVER_EXPORTED
+                )
+                packageReceiver = receiver
+                Log.d(TAG, "package_receiver_registered")
+            } catch (e: Exception) {
+                Log.w(TAG, "package_receiver_register_failed msg=${e.localizedMessage}")
+            }
+        }
+    }
+
+    fun unregisterPackageReceiver(context: Context) {
+        val appContext = context.applicationContext
+        synchronized(lock) {
+            if (receiverRefCount.decrementAndGet() > 0) return
+            receiverRefCount.set(0)
+            val receiver = packageReceiver ?: return
+            packageReceiver = null
+            try {
+                appContext.unregisterReceiver(receiver)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     fun invalidate() {
         synchronized(lock) {
             cacheReady = false
             cachedApps = emptyList()
+            _appsFlow.value = emptyList()
         }
     }
 
@@ -242,11 +330,63 @@ object InstalledAppCache {
         return loadAppsSync(context.applicationContext, forceRefresh = forceRefresh)
     }
 
+    fun setNicknames(context: Context, packageName: String, nicknames: List<String>) {
+        AppNicknameStore.setNicknames(context, packageName, nicknames)
+        syncNicknamesIntoCache(context.applicationContext)
+    }
+
+    fun addNickname(context: Context, packageName: String, nickname: String) {
+        AppNicknameStore.addNickname(context, packageName, nickname)
+        syncNicknamesIntoCache(context.applicationContext)
+    }
+
+    fun publishDisambiguation(
+        query: String,
+        options: List<CachedAppEntry>,
+        remainingCommand: String? = null
+    ) {
+        val top3 = options.distinctBy { it.packageName }.take(MAX_DISAMBIGUATION_CHOICES)
+        if (top3.isEmpty()) {
+            _pendingDisambiguation.value = null
+            return
+        }
+        _pendingDisambiguation.value = PendingAppDisambiguation(
+            query = query.trim(),
+            options = top3,
+            remainingCommand = remainingCommand
+        )
+    }
+
+    fun clearDisambiguation() {
+        _pendingDisambiguation.value = null
+    }
+
+    fun learnNicknameAndClear(context: Context, entry: CachedAppEntry, queryToSave: String) {
+        val clean = queryToSave.trim()
+        if (clean.isNotEmpty()) {
+            addNickname(context, entry.packageName, clean)
+        }
+        _pendingDisambiguation.value = null
+    }
+
+    private fun syncNicknamesIntoCache(appContext: Context) {
+        val nicknameMap = AppNicknameStore.ensureLoaded(appContext)
+        synchronized(lock) {
+            if (!cacheReady) return
+            val updated = cachedApps.map { entry ->
+                entry.copy(nicknames = nicknameMap[entry.packageName].orEmpty())
+            }
+            cachedApps = updated
+            _appsFlow.value = updated
+        }
+    }
+
     private fun loadAppsSync(appContext: Context, forceRefresh: Boolean): List<CachedAppEntry> {
         synchronized(lock) {
             if (!forceRefresh && cacheReady) return cachedApps
             val start = SystemClock.elapsedRealtime()
             val pm = appContext.packageManager
+            val nicknameMap = AppNicknameStore.ensureLoaded(appContext)
             val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
             val activities = try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -268,7 +408,7 @@ object InstalledAppCache {
                     info.loadLabel(pm)?.toString()?.trim().orEmpty()
                 } catch (_: Exception) {
                     ""
-                }.ifBlank { continue }
+                }.ifBlank { pkg.substringAfterLast('.') }
                 val normalized = normalizeText(label)
                 val compact = compactText(normalized)
                 if (normalized.isNotEmpty()) {
@@ -276,14 +416,16 @@ object InstalledAppCache {
                         packageName = pkg,
                         displayLabel = label,
                         normalizedLabel = normalized,
-                        compactLabel = compact
+                        compactLabel = compact,
+                        nicknames = nicknameMap[pkg].orEmpty()
                     )
                 }
             }
 
-            val result = seen.values.toList()
+            val result = seen.values.sortedBy { it.displayLabel.lowercase(Locale.ROOT) }
             cachedApps = result
             cacheReady = true
+            _appsFlow.value = result
             lastLoadedAtMs = SystemClock.elapsedRealtime()
             val elapsed = lastLoadedAtMs - start
             Log.d(TAG, "app_cache_loaded count=${result.size} ms=$elapsed force=$forceRefresh")
@@ -292,8 +434,12 @@ object InstalledAppCache {
     }
 
     /**
-     * Strict resolution: exact normalized label, exact compact label, or known alias group ONLY.
-     * Zero fuzzy substring guesses and zero browser fallback.
+     * Strict resolution ignoring case, spaces, and punctuation:
+     * 1. Saved custom nickname
+     * 2. Exact app name
+     * 3. Known English / Hinglish / Hindi script alias group
+     * 4. Partial name match if EXACTLY ONE app matches
+     * 5. Otherwise top-3 Ambiguous list for user tap
      */
     fun resolveStrict(context: Context, rawQuery: String): StrictAppMatchResult {
         val normalizedQuery = normalizeText(rawQuery)
@@ -305,7 +451,7 @@ object InstalledAppCache {
         val apps = getCachedApps(context)
         val match = resolveFromList(apps, rawQuery, normalizedQuery, compactQuery)
         if (match is StrictAppMatchResult.NotFound) {
-            // One refresh in case the user just installed the app after startup
+            // One refresh in case an app was just installed before broadcast delivery
             val refreshed = getCachedApps(context, forceRefresh = true)
             if (refreshed.size != apps.size) {
                 return resolveFromList(refreshed, rawQuery, normalizedQuery, compactQuery)
@@ -320,14 +466,33 @@ object InstalledAppCache {
         normalizedQuery: String,
         compactQuery: String
     ): StrictAppMatchResult {
-        // 1. Exact label match
+        // 1. Saved persistent custom nickname match (exact normalized / compact)
+        val nicknameMatches = apps.filter { entry ->
+            entry.nicknames.any { nick ->
+                val nNorm = normalizeText(nick)
+                val nCompact = compactText(nNorm)
+                nNorm == normalizedQuery || (compactQuery.length >= 2 && nCompact == compactQuery)
+            }
+        }
+        if (nicknameMatches.size == 1) {
+            return StrictAppMatchResult.Found(nicknameMatches.first(), matchSource = "nickname")
+        }
+        if (nicknameMatches.size > 1) {
+            return StrictAppMatchResult.Ambiguous(rawQuery, nicknameMatches.take(MAX_DISAMBIGUATION_CHOICES))
+        }
+
+        // 2. Exact display name match (case, spaces, punctuation ignored)
         val exactLabelMatches = apps.filter {
             it.normalizedLabel == normalizedQuery || (compactQuery.length >= 2 && it.compactLabel == compactQuery)
         }
-        if (exactLabelMatches.size == 1) return StrictAppMatchResult.Found(exactLabelMatches.first())
-        if (exactLabelMatches.size > 1) return StrictAppMatchResult.Ambiguous(rawQuery, exactLabelMatches)
+        if (exactLabelMatches.size == 1) {
+            return StrictAppMatchResult.Found(exactLabelMatches.first(), matchSource = "exact")
+        }
+        if (exactLabelMatches.size > 1) {
+            return StrictAppMatchResult.Ambiguous(rawQuery, exactLabelMatches.take(MAX_DISAMBIGUATION_CHOICES))
+        }
 
-        // 2. Known English / Hinglish / Hindi script alias match
+        // 3. Known English / Hinglish / Hindi script alias group match
         val group = ALIAS_GROUPS.firstOrNull { g ->
             g.aliases.any { alias ->
                 val normAlias = normalizeText(alias)
@@ -335,25 +500,74 @@ object InstalledAppCache {
             }
         }
         if (group != null) {
-            // Prefer exact package ID from alias group
             val pkgMatches = apps.filter { it.packageName in group.packages }
-            if (pkgMatches.size == 1) return StrictAppMatchResult.Found(pkgMatches.first())
-            if (pkgMatches.size > 1) return StrictAppMatchResult.Found(pkgMatches.first())
-
-            // Next check exact label match against any alias in the group (e.g. OEM Camera / Clock / Gallery)
+            if (pkgMatches.isNotEmpty()) {
+                return StrictAppMatchResult.Found(pkgMatches.first(), matchSource = "alias")
+            }
             val normAliases = group.aliases.map { normalizeText(it) }.toSet()
             val labelMatches = apps.filter { it.normalizedLabel in normAliases }
-            if (labelMatches.size == 1) return StrictAppMatchResult.Found(labelMatches.first())
-            if (labelMatches.size > 1) return StrictAppMatchResult.Ambiguous(rawQuery, labelMatches)
+            if (labelMatches.size == 1) {
+                return StrictAppMatchResult.Found(labelMatches.first(), matchSource = "alias")
+            }
+            if (labelMatches.size > 1) {
+                return StrictAppMatchResult.Ambiguous(rawQuery, labelMatches.take(MAX_DISAMBIGUATION_CHOICES))
+            }
+        }
+
+        // 4. Partial name match (returns Found ONLY if exactly 1 app matches; else top 3 Ambiguous)
+        if (compactQuery.length >= 2) {
+            val partialScored = apps.mapNotNull { entry ->
+                val score = scorePartialMatch(entry, normalizedQuery, compactQuery)
+                if (score > 0) entry to score else null
+            }.sortedWith(
+                compareByDescending<Pair<CachedAppEntry, Int>> { it.second }
+                    .thenBy { it.first.displayLabel.length }
+                    .thenBy { it.first.displayLabel.lowercase(Locale.ROOT) }
+            )
+            if (partialScored.size == 1) {
+                return StrictAppMatchResult.Found(partialScored.first().first, matchSource = "partial")
+            }
+            if (partialScored.size > 1) {
+                return StrictAppMatchResult.Ambiguous(
+                    rawQuery,
+                    partialScored.take(MAX_DISAMBIGUATION_CHOICES).map { it.first }
+                )
+            }
         }
 
         return StrictAppMatchResult.NotFound(rawQuery)
     }
 
+    private fun scorePartialMatch(
+        entry: CachedAppEntry,
+        normQuery: String,
+        compactQuery: String
+    ): Int {
+        var best = 0
+        val label = entry.normalizedLabel
+        val compact = entry.compactLabel
+        when {
+            label.startsWith(normQuery) -> best = maxOf(best, 100)
+            compact.startsWith(compactQuery) -> best = maxOf(best, 92)
+            label.split(' ').any { it.startsWith(normQuery) } -> best = maxOf(best, 85)
+            label.contains(normQuery) -> best = maxOf(best, 75)
+            compact.contains(compactQuery) -> best = maxOf(best, 68)
+        }
+        for (nick in entry.nicknames) {
+            val nNorm = normalizeText(nick)
+            val nCompact = compactText(nNorm)
+            when {
+                nNorm.startsWith(normQuery) -> best = maxOf(best, 98)
+                nCompact.startsWith(compactQuery) -> best = maxOf(best, 90)
+                nNorm.contains(normQuery) || nCompact.contains(compactQuery) -> best = maxOf(best, 78)
+            }
+        }
+        return best
+    }
+
     /**
-     * Kotlin-level enforcement (Requirement #8): verifies that the ORIGINAL user command
-     * explicitly mentions the requested app name, its resolved label, or one of its known aliases.
-     * Prevents Gemini from ever opening an app the user did not ask for.
+     * Kotlin-level enforcement: verifies that the ORIGINAL user command explicitly mentions
+     * the requested app name, its resolved label, a saved custom nickname, or a known alias.
      */
     fun commandExplicitlyNamesApp(
         userCommand: String,
@@ -363,13 +577,17 @@ object InstalledAppCache {
         val normCmd = normalizeText(userCommand)
         if (normCmd.isBlank()) return false
         val paddedCmd = " $normCmd "
+        val compactCmd = compactText(normCmd)
 
         val candidates = LinkedHashSet<String>()
         val normReq = normalizeText(requestedAppName)
         if (normReq.isNotBlank()) candidates.add(normReq)
         resolvedEntry?.normalizedLabel?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
+        resolvedEntry?.nicknames?.forEach { nick ->
+            val nn = normalizeText(nick)
+            if (nn.isNotBlank()) candidates.add(nn)
+        }
 
-        // Add all aliases belonging to the matching alias group (so Hindi script command authorizes English name and vice-versa)
         for (group in ALIAS_GROUPS) {
             val matchesGroup = group.aliases.any { alias ->
                 val na = normalizeText(alias)
@@ -382,11 +600,11 @@ object InstalledAppCache {
 
         return candidates.any { candidate ->
             if (candidate.length == 1) {
-                // Single-letter aliases like "x" must match as a standalone token only
                 paddedCmd.contains(" $candidate ")
             } else {
                 paddedCmd.contains(" $candidate ") ||
-                    Regex("(^|\\s)${Regex.escape(candidate)}(\\s|$)").containsMatchIn(normCmd)
+                    Regex("(^|\\s)${Regex.escape(candidate)}(\\s|$)").containsMatchIn(normCmd) ||
+                    (compactText(candidate).length >= 3 && compactCmd.contains(compactText(candidate)))
             }
         }
     }
@@ -394,7 +612,7 @@ object InstalledAppCache {
     fun normalizeText(raw: String): String {
         return raw
             .lowercase(Locale.ROOT)
-            .replace(Regex("[.,?!।;:\"'()\\[\\]{}\\-_/]+"), " ")
+            .replace(Regex("[^\\p{L}\\p{N}\\s]+"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
     }

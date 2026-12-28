@@ -1,22 +1,13 @@
 package com.example.device
 
-import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.os.Bundle
-import android.os.SystemClock
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import android.text.InputType
 import android.text.TextUtils
-import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -30,7 +21,6 @@ import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
-import androidx.core.content.ContextCompat
 import com.example.ai.GeminiDeviceAgent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -41,15 +31,13 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 /**
- * Draggable Floating Control Panel rendered via WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY.
- * Requires ZERO SYSTEM_ALERT_WINDOW permission because it runs inside ElectronTouchAccessibilityService.
- * Includes:
- * - Command input box + Run button
- * - Live Mic button (on-device SpeechRecognizer)
- * - Big red STOP button to halt any action loop immediately
- * - Quick Scroll / Navigation / Close App buttons
- * - Inline Confirmation prompt for send / pay / delete / install actions
- * - Live latest Action Log readout
+ * Floating control panel rendered via WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY.
+ * - Collapsed state shrinks to a tiny 44dp edge button hugged against the right screen edge
+ *   so it NEVER blocks scroll/swipe gestures.
+ * - Automatically collapses / turns untouchable during dispatchGesture swipes.
+ * - Routes mic listening, command execution, Gemini calls, retries, STOP, and TTS strictly
+ *   through ElectronTouchAccessibilityService.
+ * - Displays Speech / AI / Action / Total millisecond timing for every command.
  */
 class AccessibilityFloatingPanel(
     private val service: ElectronTouchAccessibilityService
@@ -59,10 +47,13 @@ class AccessibilityFloatingPanel(
 
     private var rootView: LinearLayout? = null
     private var params: WindowManager.LayoutParams? = null
-    private var collapsedContainer: LinearLayout? = null
+    private var edgeButtonContainer: LinearLayout? = null
+    private var edgeDotView: View? = null
+    private var edgeLabelView: TextView? = null
     private var expandedContainer: LinearLayout? = null
     private var commandInput: EditText? = null
     private var micButton: Button? = null
+    private var timingTextView: TextView? = null
     private var logTextView: TextView? = null
     private var confirmContainer: LinearLayout? = null
     private var confirmTitleView: TextView? = null
@@ -70,16 +61,14 @@ class AccessibilityFloatingPanel(
     private var retryContainer: LinearLayout? = null
     private var retryTitleView: TextView? = null
     private var retryDetailView: TextView? = null
-    private var pillTitleView: TextView? = null
+    private var pickerContainer: LinearLayout? = null
+    private var pickerTitleView: TextView? = null
+    private var pickerChoicesLayout: LinearLayout? = null
     private var headerTitleView: TextView? = null
 
     private var isExpanded = false
     private var isAttached = false
-    private var speechRecognizer: SpeechRecognizer? = null
-    private var isListeningSpeech = false
-    private var speechStartMs = 0L
     private var stateCollectorJob: Job? = null
-    private var commandJob: Job? = null
 
     // Theme tokens matching Electron AI Obsidian/Cyan dark palette
     private val colorSurface = Color.parseColor("#EE111827")
@@ -97,9 +86,10 @@ class AccessibilityFloatingPanel(
         if (isAttached) return true
         return try {
             val view = buildRootLayout()
-            val widthPx = ViewGroup.LayoutParams.WRAP_CONTENT
+            val dm = service.resources.displayMetrics
+            val edgeWidthPx = dp(44)
             val lp = WindowManager.LayoutParams(
-                widthPx,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -108,8 +98,8 @@ class AccessibilityFloatingPanel(
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
-                x = dp(16)
-                y = dp(140)
+                x = (dm.widthPixels - edgeWidthPx - dp(6)).coerceAtLeast(0)
+                y = (dm.heightPixels * 0.36f).toInt()
             }
             windowManager.addView(view, lp)
             rootView = view
@@ -126,9 +116,6 @@ class AccessibilityFloatingPanel(
     }
 
     fun hide() {
-        stopSpeech()
-        commandJob?.cancel()
-        commandJob = null
         stateCollectorJob?.cancel()
         stateCollectorJob = null
         val view = rootView
@@ -151,17 +138,28 @@ class AccessibilityFloatingPanel(
         }
     }
 
-    fun stopSpeech() {
-        isListeningSpeech = false
-        try {
-            speechRecognizer?.stopListening()
-            speechRecognizer?.cancel()
-            speechRecognizer?.destroy()
-        } catch (_: Exception) {
+    fun setCommandText(text: String) {
+        commandInput?.setText(text)
+    }
+
+    /**
+     * Makes the overlay completely untouchable & transparent during dispatchGesture swipes
+     * so it can never block or swallow a gesture.
+     */
+    fun setTouchPassThrough(enabled: Boolean) {
+        val view = rootView ?: return
+        val lp = params ?: return
+        if (!isAttached) return
+        val nextFlags = if (enabled) {
+            lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        } else {
+            lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
         }
-        speechRecognizer = null
-        micButton?.text = "MIC"
-        micButton?.background = roundedBg(colorCard, dp(10), colorCyan, dp(1))
+        if (nextFlags != lp.flags) {
+            lp.flags = nextFlags
+            updateWindowLayout()
+        }
+        view.alpha = if (enabled) 0.25f else 1.0f
     }
 
     private fun startObservingServiceState() {
@@ -173,7 +171,32 @@ class AccessibilityFloatingPanel(
                     logTextView?.text = if (latest != null) {
                         "${latest.timestamp} • ${latest.status}: ${latest.detail}"
                     } else {
-                        "Ready for voice or text commands"
+                        "Ready — tap MIC or type a command"
+                    }
+                }
+            }
+            launch {
+                ElectronTouchAccessibilityService.lastTiming.collect { snap ->
+                    timingTextView?.text = if (snap.totalMs > 0L || snap.speechMs > 0L || snap.aiMs > 0L || snap.actionMs > 0L) {
+                        snap.formatCompact()
+                    } else {
+                        "Speech 0ms • AI 0ms • Action 0ms • Total 0ms"
+                    }
+                    timingTextView?.setTextColor(if (snap.isError) colorCoral else colorCyan)
+                }
+            }
+            launch {
+                ElectronTouchAccessibilityService.isAssistantListening.collect { listening ->
+                    if (listening) {
+                        micButton?.text = "•••"
+                        micButton?.background = roundedBg(colorCoral, dp(10))
+                        edgeDotView?.background = roundedBg(colorCoral, dp(6))
+                        edgeLabelView?.text = "•••"
+                    } else {
+                        micButton?.text = "MIC"
+                        micButton?.background = roundedBg(colorCard, dp(10), colorCyan, dp(1))
+                        edgeDotView?.background = roundedBg(colorEmerald, dp(6))
+                        edgeLabelView?.text = "E"
                     }
                 }
             }
@@ -208,31 +231,63 @@ class AccessibilityFloatingPanel(
                 }
             }
             launch {
+                InstalledAppCache.pendingDisambiguation.collect { pending ->
+                    val container = pickerContainer ?: return@collect
+                    val choicesLayout = pickerChoicesLayout ?: return@collect
+                    choicesLayout.removeAllViews()
+                    if (pending != null && pending.options.isNotEmpty()) {
+                        if (!isExpanded) {
+                            isExpanded = true
+                            updateModeVisibility()
+                        }
+                        pickerTitleView?.text = "Which \"${pending.query}\"? (saves nickname)"
+                        pending.options.take(3).forEach { entry ->
+                            val btn = Button(service).apply {
+                                text = entry.displayLabel
+                                isAllCaps = false
+                                setTextColor(colorTextPrimary)
+                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                                typeface = Typeface.DEFAULT_BOLD
+                                background = roundedBg(colorCard, dp(10), colorAmber, dp(1))
+                                minHeight = dp(44)
+                                minimumHeight = dp(44)
+                                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                                setPadding(dp(12), dp(6), dp(12), dp(6))
+                                layoutParams = LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT
+                                ).apply { bottomMargin = dp(6) }
+                                setOnClickListener {
+                                    isExpanded = false
+                                    updateModeVisibility()
+                                    ElectronTouchAccessibilityService.resolvePendingAppChoice(service, entry)
+                                }
+                            }
+                            choicesLayout.addView(btn)
+                        }
+                        container.visibility = View.VISIBLE
+                    } else {
+                        container.visibility = View.GONE
+                    }
+                }
+            }
+            launch {
                 GeminiDeviceAgent.status.collect { agentStatus ->
                     val modeTag = agentStatus.source.ifBlank { "AI" }
                     if (agentStatus.isRunning) {
-                        val stepText = if (agentStatus.awaitingConfirmation) {
+                        headerTitleView?.text = if (agentStatus.awaitingConfirmation) {
                             "CONFIRM • ${agentStatus.currentStep}/${agentStatus.maxSteps}"
                         } else if (agentStatus.awaitingRetryApproval) {
                             "RETRY? • ${agentStatus.currentStep}/${agentStatus.maxSteps}"
-                        } else if (agentStatus.maxSteps > 0) {
-                            "$modeTag • ${agentStatus.currentStep}/${agentStatus.maxSteps}"
                         } else {
-                            "$modeTag • RUN"
+                            "ELECTRON $modeTag • ${agentStatus.currentStep}/${agentStatus.maxSteps}"
                         }
-                        pillTitleView?.text = stepText
-                        headerTitleView?.text = "ELECTRON $stepText"
                         if (agentStatus.lastStepSummary.isNotBlank()) {
                             logTextView?.text = agentStatus.lastStepSummary
                         }
                     } else {
-                        pillTitleView?.text = "Electron"
-                        val timingSuffix = if (agentStatus.totalMs > 0L) {
-                            " • $modeTag ${agentStatus.totalMs}ms"
-                        } else {
-                            " • ON"
-                        }
-                        headerTitleView?.text = "ELECTRON CONTROL$timingSuffix"
+                        val msTag = if (agentStatus.totalMs > 0L) " • $modeTag ${agentStatus.totalMs}ms" else " • READY"
+                        headerTitleView?.text = "ELECTRON$msTag"
                     }
                 }
             }
@@ -245,53 +300,33 @@ class AccessibilityFloatingPanel(
             orientation = LinearLayout.VERTICAL
         }
 
-        // --- Collapsed Draggable Pill ---
-        val pill = LinearLayout(service).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = roundedBg(colorSurface, dp(24), colorCyan, dp(1))
-            setPadding(dp(12), dp(6), dp(6), dp(6))
-        }
-        val dot = View(service).apply {
-            background = roundedBg(colorEmerald, dp(6))
-            layoutParams = LinearLayout.LayoutParams(dp(10), dp(10)).apply {
-                marginEnd = dp(8)
-            }
-        }
-        val pillTitle = TextView(service).apply {
-            text = "Electron"
-            setTextColor(colorTextPrimary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, 0, dp(10), 0)
+        // --- Collapsed Tiny Edge Button (44x44dp, hugs right edge so swipes are never blocked) ---
+        val edgeBtn = LinearLayout(service).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            background = roundedBg(colorSurface, dp(22), colorCyan, dp(1))
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
             setOnClickListener {
                 isExpanded = true
                 updateModeVisibility()
             }
         }
-        val miniStop = Button(service).apply {
-            text = "STOP"
-            isAllCaps = false
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.DEFAULT_BOLD
-            background = roundedBg(colorCoral, dp(14))
-            minHeight = dp(32)
-            minimumHeight = dp(32)
-            minWidth = dp(52)
-            minimumWidth = dp(52)
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            setOnClickListener {
-                commandJob?.cancel()
-                GeminiDeviceAgent.stop()
-            }
+        val dot = View(service).apply {
+            background = roundedBg(colorEmerald, dp(4))
+            layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply { bottomMargin = dp(2) }
         }
-        pillTitleView = pillTitle
-        pill.addView(dot)
-        pill.addView(pillTitle)
-        pill.addView(miniStop)
-        attachDragBehavior(pill)
-        attachDragBehavior(pillTitle)
+        val eLabel = TextView(service).apply {
+            text = "E"
+            setTextColor(colorCyan)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+        }
+        edgeDotView = dot
+        edgeLabelView = eLabel
+        edgeBtn.addView(dot)
+        edgeBtn.addView(eLabel)
+        attachDragBehavior(edgeBtn, snapToEdge = true)
 
         // --- Expanded Control Panel ---
         val panel = LinearLayout(service).apply {
@@ -299,7 +334,7 @@ class AccessibilityFloatingPanel(
             background = roundedBg(colorSurface, dp(18), colorBorder, dp(1))
             setPadding(dp(12), dp(10), dp(12), dp(12))
             val panelWidth = (service.resources.displayMetrics.widthPixels - dp(24))
-                .coerceIn(dp(290), dp(360))
+                .coerceIn(dp(290), dp(350))
             layoutParams = LinearLayout.LayoutParams(panelWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
 
@@ -307,10 +342,10 @@ class AccessibilityFloatingPanel(
         val header = LinearLayout(service).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(8))
+            setPadding(0, 0, 0, dp(6))
         }
         val headerTitle = TextView(service).apply {
-            text = "ELECTRON CONTROL • ON"
+            text = "ELECTRON • READY"
             setTextColor(colorCyan)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.DEFAULT_BOLD
@@ -331,10 +366,28 @@ class AccessibilityFloatingPanel(
         header.addView(headerTitle)
         header.addView(minBtn)
         header.addView(closeBtn)
-        attachDragBehavior(header)
+        attachDragBehavior(header, snapToEdge = false)
         panel.addView(header)
 
-        // Inline Safety Confirmation Card (hidden unless send/pay/delete/install pending)
+        // Timing Breakdown Strip (Speech / AI / Action / Total)
+        val timingView = TextView(service).apply {
+            text = "Speech 0ms • AI 0ms • Action 0ms • Total 0ms"
+            setTextColor(colorCyan)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            typeface = Typeface.MONOSPACE
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            background = roundedBg(colorCard, dp(8), colorBorder, dp(1))
+            setPadding(dp(8), dp(5), dp(8), dp(5))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        timingTextView = timingView
+        panel.addView(timingView)
+
+        // Inline Safety Confirmation Card
         val confirmBox = LinearLayout(service).apply {
             orientation = LinearLayout.VERTICAL
             background = roundedBg(Color.parseColor("#FF2A1A06"), dp(12), colorAmber, dp(1))
@@ -361,34 +414,12 @@ class AccessibilityFloatingPanel(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
         }
-        val cancelConfirmBtn = Button(service).apply {
-            text = "Cancel"
-            isAllCaps = false
-            setTextColor(colorTextPrimary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            background = roundedBg(colorCard, dp(8), colorBorder, dp(1))
-            minHeight = dp(34)
-            minimumHeight = dp(34)
-            setPadding(dp(12), dp(4), dp(12), dp(4))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(8) }
-            setOnClickListener { ElectronTouchAccessibilityService.cancelPendingAction() }
+        val cancelConfirmBtn = smallActionButton("Cancel", colorCard, colorTextPrimary, colorBorder) {
+            ElectronTouchAccessibilityService.cancelPendingAction()
         }
-        val okConfirmBtn = Button(service).apply {
-            text = "Confirm"
-            isAllCaps = false
-            setTextColor(colorCyanDark)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.DEFAULT_BOLD
-            background = roundedBg(colorEmerald, dp(8))
-            minHeight = dp(34)
-            minimumHeight = dp(34)
-            setPadding(dp(12), dp(4), dp(12), dp(4))
-            setOnClickListener {
-                scope.launch { ElectronTouchAccessibilityService.confirmPendingAction() }
-            }
+        (cancelConfirmBtn.layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
+        val okConfirmBtn = smallActionButton("Confirm", colorEmerald, colorCyanDark, null) {
+            scope.launch { ElectronTouchAccessibilityService.confirmPendingAction() }
         }
         cRow.addView(cancelConfirmBtn)
         cRow.addView(okConfirmBtn)
@@ -400,7 +431,7 @@ class AccessibilityFloatingPanel(
         confirmDetailView = cDetail
         panel.addView(confirmBox)
 
-        // Inline Retry / Cancel Card when a planned step fails (no auto-retry)
+        // Inline Retry / Cancel Card
         val retryBox = LinearLayout(service).apply {
             orientation = LinearLayout.VERTICAL
             background = roundedBg(Color.parseColor("#FF2A1115"), dp(12), colorCoral, dp(1))
@@ -427,43 +458,15 @@ class AccessibilityFloatingPanel(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
         }
-        val cancelRetryBtn = Button(service).apply {
-            text = "Cancel"
-            isAllCaps = false
-            setTextColor(colorTextPrimary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            background = roundedBg(colorCard, dp(8), colorBorder, dp(1))
-            minHeight = dp(34)
-            minimumHeight = dp(34)
-            setPadding(dp(12), dp(4), dp(12), dp(4))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(8) }
-            setOnClickListener { GeminiDeviceAgent.dismissPendingRetry() }
+        val cancelRetryBtn = smallActionButton("Cancel", colorCard, colorTextPrimary, colorBorder) {
+            ElectronTouchAccessibilityService.dismissPendingAssistantRetry()
         }
-        val approveRetryBtn = Button(service).apply {
-            text = "Retry"
-            isAllCaps = false
-            setTextColor(colorCyanDark)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.DEFAULT_BOLD
-            background = roundedBg(colorCyan, dp(8))
-            minHeight = dp(34)
-            minimumHeight = dp(34)
-            setPadding(dp(12), dp(4), dp(12), dp(4))
-            setOnClickListener {
-                commandJob?.cancel()
-                commandJob = scope.launch {
-                    val res = GeminiDeviceAgent.approveAndRetryPending(service.applicationContext)
-                    if (res != null) {
-                        logTextView?.text = res.finalMessage
-                    }
-                }
-            }
+        (cancelRetryBtn.layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
+        val okRetryBtn = smallActionButton("Retry", colorCyan, colorCyanDark, null) {
+            ElectronTouchAccessibilityService.retryPendingAssistantStep()
         }
         rRow.addView(cancelRetryBtn)
-        rRow.addView(approveRetryBtn)
+        rRow.addView(okRetryBtn)
         retryBox.addView(rTitle)
         retryBox.addView(rDetail)
         retryBox.addView(rRow)
@@ -472,7 +475,44 @@ class AccessibilityFloatingPanel(
         retryDetailView = rDetail
         panel.addView(retryBox)
 
-        // Command input row + Run + Mic
+        // Inline Top-3 App Disambiguation Picker Card (saves tapped app as persistent nickname)
+        val pickerBox = LinearLayout(service).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(Color.parseColor("#FF2A1A06"), dp(12), colorAmber, dp(1))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        val pTitle = TextView(service).apply {
+            text = "Which app?"
+            setTextColor(colorAmber)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, dp(6))
+        }
+        val pChoices = LinearLayout(service).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val pCancelRow = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        val pCancelBtn = smallActionButton("Cancel", colorCard, colorTextPrimary, colorBorder) {
+            ElectronTouchAccessibilityService.cancelPendingAppChoice()
+        }
+        pCancelRow.addView(pCancelBtn)
+        pickerBox.addView(pTitle)
+        pickerBox.addView(pChoices)
+        pickerBox.addView(pCancelRow)
+        pickerContainer = pickerBox
+        pickerTitleView = pTitle
+        pickerChoicesLayout = pChoices
+        panel.addView(pickerBox)
+
+        // Command input row + RUN + MIC (on-demand only!)
         val inputRow = LinearLayout(service).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -482,7 +522,7 @@ class AccessibilityFloatingPanel(
             ).apply { bottomMargin = dp(8) }
         }
         val input = EditText(service).apply {
-            hint = "Hindi / Hinglish / English command…"
+            hint = "Command or question…"
             setHintTextColor(colorTextSecondary)
             setTextColor(colorTextPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -541,123 +581,157 @@ class AccessibilityFloatingPanel(
             minWidth = dp(48)
             minimumWidth = dp(48)
             setPadding(dp(10), dp(4), dp(10), dp(4))
-            setOnClickListener { toggleVoiceListening() }
+            setOnClickListener {
+                setInputFocusable(false)
+                hideSoftKeyboard()
+                ElectronTouchAccessibilityService.toggleAssistantMic()
+            }
         }
+        commandInput = input
+        micButton = micBtn
         inputRow.addView(input)
         inputRow.addView(runBtn)
         inputRow.addView(micBtn)
-        commandInput = input
-        micButton = micBtn
         panel.addView(inputRow)
 
         // Quick action chips row
-        val chipScroll = HorizontalScrollView(service).apply {
+        val chipsScroll = HorizontalScrollView(service).apply {
             isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(8) }
         }
-        val chipRow = LinearLayout(service).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val quickActions = listOf(
-            "▲ Up" to "scroll up",
-            "▼ Down" to "scroll down",
-            "◀ Left" to "scroll left",
-            "▶ Right" to "scroll right",
-            "↩ Back" to "back",
-            "● Home" to "home",
-            "▣ Recents" to "recents",
-            "🔔 Notif" to "notifications",
-            "✕ Close App" to "close app"
-        )
-        quickActions.forEach { (label, cmd) ->
+        val chipsRow = LinearLayout(service).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf(
+            "Down" to "scroll down",
+            "Up" to "scroll up",
+            "Thoda ↓" to "thoda neeche",
+            "Left" to "scroll left",
+            "Right" to "scroll right",
+            "Back" to "back",
+            "Home" to "home",
+            "Recents" to "recents",
+            "Close" to "close app"
+        ).forEach { (label, cmdText) ->
             val chip = Button(service).apply {
                 text = label
                 isAllCaps = false
                 setTextColor(colorTextPrimary)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                background = roundedBg(colorCard, dp(8), colorBorder, dp(1))
+                background = roundedBg(colorCard, dp(10), colorBorder, dp(1))
                 minHeight = dp(34)
                 minimumHeight = dp(34)
-                minWidth = 0
-                minimumWidth = 0
+                minWidth = dp(48)
+                minimumWidth = dp(48)
                 setPadding(dp(10), dp(4), dp(10), dp(4))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { marginEnd = dp(6) }
-                setOnClickListener { executeOverlayCommand(cmd, forceDirect = true) }
+                setOnClickListener {
+                    isExpanded = false
+                    updateModeVisibility()
+                    ElectronTouchAccessibilityService.submitAssistantCommand(cmdText, speakReply = false)
+                }
             }
-            chipRow.addView(chip)
+            chipsRow.addView(chip)
         }
-        chipScroll.addView(chipRow)
-        panel.addView(chipScroll)
+        chipsScroll.addView(chipsRow)
+        panel.addView(chipsScroll)
 
-        // BIG STOP button
-        val bigStopBtn = Button(service).apply {
-            text = "■ STOP ALL ACTIONS"
+        // Big red STOP button
+        val stopBtn = Button(service).apply {
+            text = "STOP ALL ACTIONS"
             isAllCaps = false
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.DEFAULT_BOLD
             background = roundedBg(colorCoral, dp(12))
-            minHeight = dp(46)
-            minimumHeight = dp(46)
+            minHeight = dp(44)
+            minimumHeight = dp(44)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(6) }
+            ).apply { bottomMargin = dp(8) }
             setOnClickListener {
-                commandJob?.cancel()
-                GeminiDeviceAgent.stop()
+                ElectronTouchAccessibilityService.stopAllAssistantWork()
             }
         }
-        panel.addView(bigStopBtn)
+        panel.addView(stopBtn)
 
-        // Live action log readout
+        // Latest Action Log Line
         val logView = TextView(service).apply {
-            text = "Ready for voice or text commands"
+            text = "Ready — tap MIC or type a command"
             setTextColor(colorTextSecondary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
+            background = roundedBg(colorCard, dp(8), colorBorder, dp(1))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
         }
         logTextView = logView
         panel.addView(logView)
 
-        collapsedContainer = pill
+        edgeButtonContainer = edgeBtn
         expandedContainer = panel
-        root.addView(pill)
+        root.addView(edgeBtn)
         root.addView(panel)
         return root
     }
 
-    private fun smallHeaderButton(symbol: String, onClick: () -> Unit): Button {
-        return Button(service).apply {
-            text = symbol
-            isAllCaps = false
-            setTextColor(colorTextPrimary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            background = roundedBg(colorCard, dp(8), colorBorder, dp(1))
-            minHeight = dp(32)
-            minimumHeight = dp(32)
-            minWidth = dp(36)
-            minimumWidth = dp(36)
-            setPadding(dp(8), 0, dp(8), 0)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginStart = dp(6) }
-            setOnClickListener { onClick() }
-        }
+    private fun smallActionButton(
+        label: String,
+        bgColor: Int,
+        textColor: Int,
+        strokeColor: Int?,
+        onClick: () -> Unit
+    ): Button = Button(service).apply {
+        text = label
+        isAllCaps = false
+        setTextColor(textColor)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        typeface = Typeface.DEFAULT_BOLD
+        background = roundedBg(bgColor, dp(8), strokeColor, if (strokeColor != null) dp(1) else 0)
+        minHeight = dp(34)
+        minimumHeight = dp(34)
+        setPadding(dp(12), dp(4), dp(12), dp(4))
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        setOnClickListener { onClick() }
+    }
+
+    private fun smallHeaderButton(label: String, onClick: () -> Unit): Button = Button(service).apply {
+        text = label
+        isAllCaps = false
+        setTextColor(colorTextPrimary)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        background = roundedBg(colorCard, dp(8), colorBorder, dp(1))
+        minHeight = dp(32)
+        minimumHeight = dp(32)
+        minWidth = dp(36)
+        minimumWidth = dp(36)
+        setPadding(dp(8), 0, dp(8), 0)
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(6) }
+        setOnClickListener { onClick() }
     }
 
     private fun updateModeVisibility() {
-        collapsedContainer?.visibility = if (isExpanded) View.GONE else View.VISIBLE
+        edgeButtonContainer?.visibility = if (isExpanded) View.GONE else View.VISIBLE
         expandedContainer?.visibility = if (isExpanded) View.VISIBLE else View.GONE
+        val lp = params ?: return
+        val dm = service.resources.displayMetrics
+        if (!isExpanded) {
+            // Snap compact button cleanly to the closest vertical edge so it stays out of swipe paths
+            lp.x = if (lp.x + dp(22) < dm.widthPixels / 2) dp(4) else (dm.widthPixels - dp(48)).coerceAtLeast(0)
+        } else {
+            lp.x = dp(12)
+        }
         updateWindowLayout()
     }
 
@@ -707,192 +781,12 @@ class AccessibilityFloatingPanel(
         setInputFocusable(false)
         hideSoftKeyboard()
         if (text.isNotEmpty()) {
-            executeOverlayCommand(text)
-        }
-    }
-
-    private fun executeOverlayCommand(
-        rawCommand: String,
-        forceDirect: Boolean = false,
-        speechElapsedMs: Long? = null
-    ) {
-        val trimmed = rawCommand.trim()
-        if (trimmed.isEmpty()) return
-
-        commandJob?.cancel()
-        commandJob = scope.launch {
-            val cmd = VoiceCommandParser.parse(trimmed, isDockCurrentlyVisible = false)
-            if (cmd == VoiceUiCommand.StopSpeakingOnly) {
-                GeminiDeviceAgent.stop()
-                return@launch
-            }
-
-            if (forceDirect && cmd != null) {
-                ElectronTouchAccessibilityService.recordLog("Command", "RUN", trimmed)
-                val action = mapParsedCommandToAction(cmd)
-                if (action != null) {
-                    val res = AutonomousActionEngine.execute(service.applicationContext, action)
-                    if (action.tool == "app.open" || action.tool == "settings.open" || action.tool == "browser.search") {
-                        ElectronTouchAccessibilityService.recordLog(
-                            action.label,
-                            if (res.success) "OK" else "FAILED",
-                            res.detail
-                        )
-                    }
-                }
-                return@launch
-            }
-
-            // Fast exact Kotlin path first, otherwise single-call Gemini 3.5 Flash-Lite
-            val result = GeminiDeviceAgent.runCommand(
-                context = service.applicationContext,
-                userCommand = trimmed,
-                speechElapsedMs = speechElapsedMs
-            )
-            logTextView?.text = result.finalMessage
-        }
-    }
-
-    private fun mapParsedCommandToAction(cmd: VoiceUiCommand): AgentToolAction? = when (cmd) {
-        is VoiceUiCommand.ScreenScroll -> AgentToolAction(
-            "screen.scroll",
-            "Scroll ${cmd.direction}",
-            mapOf("direction" to cmd.direction, "count" to cmd.count.toString(), "amount" to cmd.amount)
-        )
-        is VoiceUiCommand.ScreenSwipe -> AgentToolAction(
-            "screen.swipe",
-            "Swipe ${cmd.direction}",
-            mapOf("direction" to cmd.direction)
-        )
-        is VoiceUiCommand.ScreenTap -> AgentToolAction(
-            "screen.click",
-            if (cmd.targetText.isNullOrBlank()) "Tap Screen" else "Tap ${cmd.targetText}",
-            if (cmd.targetText.isNullOrBlank()) mapOf("x_percent" to "50", "y_percent" to "50") else mapOf("target" to cmd.targetText)
-        )
-        is VoiceUiCommand.ScreenNavigate -> AgentToolAction(
-            "screen.navigate",
-            "Navigate ${cmd.action}",
-            mapOf("action" to cmd.action)
-        )
-        is VoiceUiCommand.CloseApp -> AgentToolAction(
-            "app.close",
-            "Close App",
-            mapOf("mode" to if (cmd.homeOnly) "home" else "recents_swipe")
-        )
-        is VoiceUiCommand.KeyboardType -> AgentToolAction(
-            "keyboard.type",
-            "Type Text",
-            mapOf("text" to cmd.text, "submit" to cmd.submit.toString())
-        )
-        is VoiceUiCommand.KeyboardPress -> AgentToolAction(
-            "keyboard.press",
-            cmd.label,
-            mapOf("key" to cmd.key)
-        )
-        is VoiceUiCommand.OpenApp -> AgentToolAction(
-            "app.open",
-            cmd.label,
-            mapOf("name" to cmd.appName)
-        )
-        is VoiceUiCommand.OpenSettings -> AgentToolAction(
-            "settings.open",
-            cmd.label,
-            mapOf("name" to cmd.section)
-        )
-        is VoiceUiCommand.AdjustVolume -> AgentToolAction(
-            "volume.adjust",
-            cmd.label,
-            mapOf("level" to cmd.level)
-        )
-        is VoiceUiCommand.WebSearch -> AgentToolAction(
-            "browser.search",
-            cmd.label,
-            mapOf("query" to cmd.query, "engine" to cmd.engine)
-        )
-        else -> null
-    }
-
-    private fun toggleVoiceListening() {
-        if (isListeningSpeech) {
-            stopSpeech()
-            return
-        }
-        val hasMic = ContextCompat.checkSelfPermission(
-            service,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!hasMic) {
-            ElectronTouchAccessibilityService.recordLog("Mic", "BLOCKED", "Grant Microphone permission in Electron AI")
-            return
-        }
-        if (!SpeechRecognizer.isRecognitionAvailable(service)) {
-            ElectronTouchAccessibilityService.recordLog("Mic", "FAILED", "Speech recognition unavailable on device")
-            return
-        }
-
-        try {
-            stopSpeech()
-            speechStartMs = SystemClock.elapsedRealtime()
-            val recognizer = SpeechRecognizer.createSpeechRecognizer(service)
-            speechRecognizer = recognizer
-            isListeningSpeech = true
-            micButton?.text = "•••"
-            micButton?.background = roundedBg(colorCoral, dp(10))
-
-            recognizer.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {
-                    speechStartMs = SystemClock.elapsedRealtime()
-                }
-                override fun onBeginningOfSpeech() {
-                    speechStartMs = SystemClock.elapsedRealtime()
-                }
-                override fun onRmsChanged(rmsdB: Float) = Unit
-                override fun onBufferReceived(buffer: ByteArray?) = Unit
-                override fun onEndOfSpeech() = Unit
-                override fun onPartialResults(partialResults: Bundle?) = Unit
-                override fun onEvent(eventType: Int, params: Bundle?) = Unit
-
-                override fun onError(error: Int) {
-                    val elapsed = (SystemClock.elapsedRealtime() - speechStartMs).coerceAtLeast(0L)
-                    Log.w("ElectronPerf", "overlay_speech_error code=$error ms=$elapsed")
-                    stopSpeech()
-                    ElectronTouchAccessibilityService.recordLog("Mic", "FAILED", "Speech error $error (${elapsed}ms)")
-                }
-
-                override fun onResults(results: Bundle?) {
-                    val elapsed = (SystemClock.elapsedRealtime() - speechStartMs).coerceAtLeast(0L)
-                    val heard = results
-                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull()
-                        ?.trim()
-                        .orEmpty()
-                    stopSpeech()
-                    if (heard.isNotEmpty()) {
-                        Log.d("ElectronPerf", "overlay_speech_result ms=$elapsed text=\"$heard\"")
-                        commandInput?.setText(heard)
-                        executeOverlayCommand(heard, speechElapsedMs = elapsed)
-                    }
-                }
-            })
-
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 800L)
-            }
-            recognizer.startListening(intent)
-        } catch (e: Exception) {
-            stopSpeech()
-            ElectronTouchAccessibilityService.recordLog("Mic", "FAILED", e.localizedMessage ?: "Mic start failed")
+            ElectronTouchAccessibilityService.submitAssistantCommand(text, speakReply = true)
         }
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun attachDragBehavior(target: View) {
+    private fun attachDragBehavior(target: View, snapToEdge: Boolean) {
         var initialX = 0
         var initialY = 0
         var touchStartX = 0f
@@ -901,6 +795,7 @@ class AccessibilityFloatingPanel(
 
         target.setOnTouchListener { _, event ->
             val lp = params ?: return@setOnTouchListener false
+            val dm = service.resources.displayMetrics
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     initialX = lp.x
@@ -915,14 +810,21 @@ class AccessibilityFloatingPanel(
                     val dy = (event.rawY - touchStartY).toInt()
                     if (abs(dx) > dp(4) || abs(dy) > dp(4)) {
                         moved = true
-                        lp.x = initialX + dx
-                        lp.y = initialY + dy
+                        lp.x = (initialX + dx).coerceIn(0, (dm.widthPixels - dp(44)).coerceAtLeast(0))
+                        lp.y = (initialY + dy).coerceIn(dp(40), (dm.heightPixels - dp(96)).coerceAtLeast(dp(40)))
                         updateWindowLayout()
                     }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!moved) {
+                    if (moved && snapToEdge) {
+                        lp.x = if (lp.x + dp(22) < dm.widthPixels / 2) {
+                            dp(4)
+                        } else {
+                            (dm.widthPixels - dp(48)).coerceAtLeast(0)
+                        }
+                        updateWindowLayout()
+                    } else if (!moved) {
                         target.performClick()
                     }
                     true
