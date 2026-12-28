@@ -473,32 +473,95 @@ class ElectronBackgroundService : Service() {
                     else -> Unit
                 }
 
-                // Execute real device / screen / web actions once from the final reply, enforcing app-name authorization
-                for (action in actions) {
-                    if (action.tool == "live_call.end" || action.tool == "call.end" || action.tool == "live.end") {
-                        continue
-                    }
-                    if (action.tool == "app.open" || action.tool == "open_app") {
-                        val reqName = action.params["name"] ?: action.params["app_name"] ?: ""
-                        if (!InstalledAppCache.commandExplicitlyNamesApp(heardTranscript, reqName, null)) {
-                            Log.w(TAG, "Blocked unrequested app.open=$reqName for heard=\"$heardTranscript\"")
-                            ElectronTouchAccessibilityService.recordLog(
-                                "open_app",
-                                "BLOCKED",
-                                "Command did not name \"$reqName\""
+                // Direct fast-path execution so open app, scroll, navigation, call, shutdown/power menu, and lock
+                // ALWAYS run reliably in background even if the chat LLM forgets to emit a markdown ```action block!
+                var executedLocalDirect = false
+                var directFeedback: String? = null
+                val localFastMatch = if (!endedByCommand && heardTranscript.isNotBlank()) {
+                    FastLocalCommandMatcher.matchExact(heardTranscript)
+                } else {
+                    null
+                }
+                if (localFastMatch != null) {
+                    val fastAction = when (localFastMatch) {
+                        is FastLocalCommandMatcher.LocalMatch.OpenApp ->
+                            AgentToolAction("app.open", "Open ${localFastMatch.appName}", mapOf("name" to localFastMatch.appName))
+                        is FastLocalCommandMatcher.LocalMatch.Scroll ->
+                            AgentToolAction(
+                                "screen.scroll",
+                                "Scroll ${localFastMatch.direction}",
+                                mapOf(
+                                    "direction" to localFastMatch.direction,
+                                    "count" to localFastMatch.count.toString(),
+                                    "amount" to localFastMatch.amount
+                                )
                             )
-                            continue
-                        }
+                        is FastLocalCommandMatcher.LocalMatch.Navigate ->
+                            AgentToolAction("screen.navigate", "Navigate ${localFastMatch.action}", mapOf("action" to localFastMatch.action))
+                        is FastLocalCommandMatcher.LocalMatch.TypeText ->
+                            AgentToolAction("keyboard.type", "Type Text", mapOf("text" to localFastMatch.text, "submit" to "false"))
+                        is FastLocalCommandMatcher.LocalMatch.CallContact ->
+                            AgentToolAction("phone.call", "Call ${localFastMatch.target}", mapOf("name" to localFastMatch.target))
+                        is FastLocalCommandMatcher.LocalMatch.PowerAction ->
+                            if (localFastMatch.kind == "lock") {
+                                AgentToolAction("device.lock_screen", "Lock Screen", emptyMap())
+                            } else {
+                                AgentToolAction("device.power_menu", "Open Power Menu", emptyMap())
+                            }
                     }
                     try {
-                        val execRes = AutonomousActionEngine.execute(applicationContext, action, serviceActionCallbacks)
-                        if (execRes.status == ToolExecutionStatus.PERMISSION_REQUIRED &&
-                            (action.tool.startsWith("screen.") || action.tool.startsWith("keyboard."))
-                        ) {
-                            speaker?.speak("$currentHonorific, screen scroll aur typing ke liye Electron AI Touch and Scroll Accessibility ON kijiye.")
-                        }
+                        val execRes = AutonomousActionEngine.execute(applicationContext, fastAction, serviceActionCallbacks)
+                        executedLocalDirect = true
+                        directFeedback = execRes.detail
+                        ElectronTouchAccessibilityService.recordLog(
+                            "LiveCall",
+                            if (execRes.success) "OK" else execRes.status.badgeText,
+                            execRes.detail
+                        )
                     } catch (e: Exception) {
-                        Log.w(TAG, "Action failed in live call: ${action.tool}", e)
+                        Log.w(TAG, "Direct fast action failed in live call: ${fastAction.tool}", e)
+                        directFeedback = e.localizedMessage ?: "Action failed."
+                    }
+                }
+
+                // Execute LLM-emitted device / screen / web actions (if not already handled by the exact fast path)
+                if (!executedLocalDirect) {
+                    for (action in actions) {
+                        if (action.tool == "live_call.end" || action.tool == "call.end" || action.tool == "live.end") {
+                            continue
+                        }
+                        if (action.tool == "app.open" || action.tool == "open_app") {
+                            val reqName = (action.params["name"] ?: action.params["app"] ?: action.params["app_name"] ?: "").trim()
+                            val resolvedEntry = when (val m = InstalledAppCache.resolveStrict(applicationContext, reqName)) {
+                                is StrictAppMatchResult.Found -> m.entry
+                                else -> null
+                            }
+                            if (heardTranscript.isNotBlank() &&
+                                !InstalledAppCache.commandExplicitlyNamesApp(heardTranscript, reqName, resolvedEntry)
+                            ) {
+                                Log.w(TAG, "Blocked unrequested app.open=$reqName for heard=\"$heardTranscript\"")
+                                ElectronTouchAccessibilityService.recordLog(
+                                    "open_app",
+                                    "BLOCKED",
+                                    "Command did not name \"$reqName\""
+                                )
+                                directFeedback = "Maine \"$reqName\" open nahi kiya kyunki aapne uska naam nahi liya."
+                                continue
+                            }
+                        }
+                        try {
+                            val execRes = AutonomousActionEngine.execute(applicationContext, action, serviceActionCallbacks)
+                            if (execRes.status == ToolExecutionStatus.PERMISSION_REQUIRED &&
+                                (action.tool.startsWith("screen.") || action.tool.startsWith("keyboard.") || action.tool.startsWith("device."))
+                            ) {
+                                directFeedback = "$currentHonorific, is action ke liye Electron AI Touch and Scroll Accessibility ON kijiye."
+                            } else if (!execRes.success && directFeedback == null) {
+                                directFeedback = execRes.detail
+                            }
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Action failed in live call: ${action.tool}", e)
+                            if (directFeedback == null) directFeedback = e.localizedMessage ?: "Action failed."
+                        }
                     }
                 }
 
@@ -507,8 +570,11 @@ class ElectronBackgroundService : Service() {
                     speaker?.speak(bye) {
                         endCallAndCleanup()
                     }
+                } else if (!directFeedback.isNullOrBlank()) {
+                    _runtimeState.update { it.copy(liveCaption = directFeedback) }
+                    speaker?.speak(directFeedback)
                 } else {
-                    speaker?.speak(finalReply)
+                    speaker?.speak(displayCaption.ifBlank { finalReply })
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.w(TAG, "Live call turn timed out", e)

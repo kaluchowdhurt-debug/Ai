@@ -303,6 +303,16 @@ object GeminiDeviceAgent {
                     parameters = emptyMap()
                 ),
                 FunctionDeclaration(
+                    name = "open_power_menu",
+                    description = "Open Android Power menu (Shutdown / Restart) with confirmation. Use when user asks to shut down, power off, switch off, or restart the phone.",
+                    parameters = emptyMap()
+                ),
+                FunctionDeclaration(
+                    name = "lock_screen",
+                    description = "Lock the phone screen with confirmation.",
+                    parameters = emptyMap()
+                ),
+                FunctionDeclaration(
                     name = "read_screen",
                     description = "Read non-sensitive interactive elements on the active screen.",
                     parameters = emptyMap()
@@ -1203,6 +1213,12 @@ object GeminiDeviceAgent {
                 AgentToolAction("keyboard.type", "Type Text", mapOf("text" to localMatch.text, "submit" to "false"))
             is FastLocalCommandMatcher.LocalMatch.CallContact ->
                 AgentToolAction("phone.call", "Call ${localMatch.target}", mapOf("name" to localMatch.target))
+            is FastLocalCommandMatcher.LocalMatch.PowerAction ->
+                if (localMatch.kind == "lock") {
+                    AgentToolAction("device.lock_screen", "Lock Screen", emptyMap())
+                } else {
+                    AgentToolAction("device.power_menu", "Open Power Menu", emptyMap())
+                }
         }
 
         val actionStart = SystemClock.elapsedRealtime()
@@ -1509,6 +1525,8 @@ object GeminiDeviceAgent {
                 )
             )
             "open_camera" -> AgentToolAction("camera.open", "Open Camera", emptyMap())
+            "open_power_menu" -> AgentToolAction("device.power_menu", "Open Power Menu", emptyMap())
+            "lock_screen" -> AgentToolAction("device.lock_screen", "Lock Screen", emptyMap())
             else -> null
         }
     }

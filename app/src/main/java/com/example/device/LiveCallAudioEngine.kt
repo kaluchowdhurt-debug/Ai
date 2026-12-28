@@ -299,11 +299,11 @@ class LiveCallAudioEngine(
                     preRollQueue.addLast(pcmBytes)
 
                     val startThreshold = when {
-                        speakingNow -> maxOf(1150.0, noiseFloor * 3.8)
+                        speakingNow -> maxOf(1450.0, noiseFloor * 4.2)
                         mediaPlaying -> maxOf(650.0, noiseFloor * 2.6)
                         else -> maxOf(260.0, noiseFloor * 1.95)
                     }
-                    val requiredFrames = if (speakingNow) 6 else 3 // 120ms barge-in, 60ms instant pickup
+                    val requiredFrames = if (speakingNow) 8 else 3 // 160ms barge-in, 60ms instant pickup
 
                     if (rms > startThreshold && looksLikeVoiceBand) {
                         speechStartStreak++
@@ -344,9 +344,9 @@ class LiveCallAudioEngine(
                         trailingSilenceFrames++
                     }
 
-                    // Fast endpoint after ~480ms (24 frames) of silence, or cap at 14 seconds (700 frames)
-                    val reachedPause = trailingSilenceFrames >= 24
-                    val reachedMaxTurn = totalRecordedFrames >= 700
+                    // Wait ~760ms (38 frames) of silence so natural pauses don't cut off questions mid-sentence
+                    val reachedPause = trailingSilenceFrames >= 38
+                    val reachedMaxTurn = totalRecordedFrames >= 750
 
                     if (reachedPause || reachedMaxTurn) {
                         isRecordingUtterance = false
@@ -400,6 +400,14 @@ class LiveCallAudioEngine(
             try {
                 record.release()
             } catch (_: Exception) {
+            }
+            running.set(false)
+            mainHandler.post {
+                _state.value = LiveCallAudioState(
+                    isActive = false,
+                    phase = LiveCallAudioPhase.STOPPED,
+                    audioLevel = 0f
+                )
             }
         }
     }

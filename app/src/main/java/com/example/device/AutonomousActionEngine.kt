@@ -114,7 +114,8 @@ object AutonomousActionEngine {
             "screen.swipe", "screen.scroll", "screen.navigate",
             "screen.share_stop", "live_call.start", "call.start", "live.start",
             "live_call.end", "call.end", "live.end",
-            "keyboard.type", "keyboard.press", "keyboard.shortcut" -> false
+            "keyboard.type", "keyboard.press", "keyboard.shortcut",
+            "device.power_menu", "open_power_menu", "device.lock_screen", "lock_screen" -> false
             else -> true
         }
     }
@@ -142,6 +143,32 @@ object AutonomousActionEngine {
             "volume.adjust" -> executeVolumeAdjust(context, action)
             "set_alarm" -> executeSetAlarm(context, action)
             "set_timer" -> executeSetTimer(context, action)
+            "device.power_menu", "open_power_menu" -> {
+                if (!ElectronTouchAccessibilityService.isConnected.value) {
+                    accessibilityRequiredResult(action, callbacks)
+                } else {
+                    val (ok, detail) = ElectronTouchAccessibilityService.openPowerMenu()
+                    ToolExecutionResult(
+                        tool = action.tool,
+                        label = action.label,
+                        status = if (ok) ToolExecutionStatus.COMPLETED else ToolExecutionStatus.CONFIRMATION_REQUIRED,
+                        detail = detail
+                    )
+                }
+            }
+            "device.lock_screen", "lock_screen" -> {
+                if (!ElectronTouchAccessibilityService.isConnected.value) {
+                    accessibilityRequiredResult(action, callbacks)
+                } else {
+                    val (ok, detail) = ElectronTouchAccessibilityService.lockScreen()
+                    ToolExecutionResult(
+                        tool = action.tool,
+                        label = action.label,
+                        status = if (ok) ToolExecutionStatus.COMPLETED else ToolExecutionStatus.CONFIRMATION_REQUIRED,
+                        detail = detail
+                    )
+                }
+            }
 
             // Clipboard & Share
             "clipboard.copy", "copy_text", "clipboard" -> executeCopyText(context, action)

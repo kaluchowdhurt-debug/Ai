@@ -818,6 +818,7 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             val launchCtx = service ?: context.applicationContext
             val pm = launchCtx.packageManager
             var stage1Error: String? = null
+            val beforePkg = service?.rootInActiveWindow?.packageName?.toString().orEmpty()
 
             val launchIntent = try {
                 pm.getLaunchIntentForPackage(entry.packageName)
@@ -851,7 +852,9 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                         timeoutMs = 1_500L
                     )
                     val activePkg = service.rootInActiveWindow?.packageName?.toString().orEmpty()
-                    if (activePkg == entry.packageName || activePkg != context.packageName) {
+                    if (activePkg == entry.packageName ||
+                        (activePkg.isNotBlank() && beforePkg.isNotBlank() && activePkg != beforePkg)
+                    ) {
                         recordLog("Open App", "OK", "Opened ${entry.displayLabel}")
                         return@withContext true to "Opened ${entry.displayLabel}"
                     }
@@ -859,7 +862,7 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                 } else {
                     stage1Error = startAttempt
                 }
-            } else {
+            } else if (stage1Error == null) {
                 stage1Error = "No launch intent for ${entry.displayLabel} (${entry.packageName})"
             }
 
@@ -1149,17 +1152,26 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                 else -> ScrollVector(centerX, h * (0.50f + halfSpanY), centerX, h * (0.50f - halfSpanY), "down")
             }
 
-            // Temporarily make overlay untouchable / collapsed so it never intercepts the swipe
+            // Temporarily make overlay untouchable / collapsed and yield 1 frame so it never blocks the swipe
             service.floatingPanel?.setTouchPassThrough(true)
+            delay(45L)
             stopRequested = false
             var completed = 0
+            var usedNodeFallback = false
+            val isVertical = label == "up" || label == "down"
+            val scrollNodeAction = if (label == "down" || label == "right") {
+                AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            } else {
+                AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            }
             try {
                 for (step in 0 until count) {
                     if (stopRequested) {
                         recordLog("Scroll $label", "STOPPED", "Stopped after $completed step(s)")
                         return@withContext false to "Scroll stopped by user."
                     }
-                    val stepOk = service.dispatchSwipeGesture(
+                    val beforeVer = _screenChangeVersion.value
+                    var stepOk = service.dispatchSwipeGesture(
                         startX = vector.startX,
                         startY = vector.startY,
                         endX = vector.endX,
@@ -1171,6 +1183,24 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                         "gesture_scroll dir=$label step=${step + 1}/$count small=$isSmall ok=$stepOk " +
                             "(${vector.startX.toInt()},${vector.startY.toInt()})->(${vector.endX.toInt()},${vector.endY.toInt()})"
                     )
+                    val screenMoved = if (stepOk) {
+                        awaitScreenChange(
+                            afterScreenVersion = beforeVer,
+                            expectWindowSwitch = false,
+                            timeoutMs = 350L
+                        ).first
+                    } else {
+                        false
+                    }
+                    // Fallback to native Accessibility node scroll if gesture failed OR screen didn't actually scroll
+                    if (!stepOk || !screenMoved) {
+                        val node = service.findBestScrollableNode(isVertical, scrollNodeAction, w.toInt(), h.toInt())
+                        if (node != null && node.performAction(scrollNodeAction)) {
+                            stepOk = true
+                            usedNodeFallback = true
+                            Log.i("ElectronPerf", "node_scroll_fallback dir=$label step=${step + 1}/$count ok=true")
+                        }
+                    }
                     if (stepOk) {
                         completed++
                     } else if (completed == 0) {
@@ -1184,12 +1214,13 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             if (completed > 0) {
                 val distTag = if (isSmall) " slightly" else ""
                 val suffix = if (completed > 1) " ($completed×)" else ""
-                val msg = "Scrolled $label$distTag$suffix"
+                val modeTag = if (usedNodeFallback) " [node]" else ""
+                val msg = "Scrolled $label$distTag$suffix$modeTag"
                 recordLog("Scroll", "OK", msg)
                 true to msg
             } else {
-                recordLog("Scroll", "FAILED", "Gesture scroll $label cancelled")
-                false to "Scroll gesture was cancelled."
+                recordLog("Scroll", "FAILED", "Scroll $label failed (gesture + node fallback)")
+                false to "Could not scroll $label on this screen."
             }
         }
 
@@ -1475,6 +1506,61 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             recordLog("Navigate", if (ok) "OK" else "FAILED", "Pressed $label")
             if (ok) true to "Pressed $label" else false to "Could not trigger $label."
         }
+
+        /**
+         * Opens the Android system Power Dialog (Shutdown / Restart / Emergency menu).
+         * Non-root Android prohibits silent automatic power-off for OS security, so this ALWAYS
+         * confirms with the user first and then triggers GLOBAL_ACTION_POWER_DIALOG.
+         */
+        suspend fun openPowerMenu(bypassConfirmation: Boolean = false): Pair<Boolean, String> =
+            withContext(Dispatchers.Main) {
+                val service = instance
+                    ?: return@withContext false to "Enable 'Electron AI Touch & Scroll' in Android Accessibility Settings first."
+                if (!bypassConfirmation) {
+                    requestConfirmation(
+                        title = "Open Power Menu?",
+                        detail = "Android doesn't allow apps to shut down directly. Open the Power menu so you can tap Power off or Restart?",
+                        actionName = "Power Menu"
+                    ) {
+                        openPowerMenu(bypassConfirmation = true)
+                    }
+                    return@withContext false to "Android security blocks auto power-off. Confirm to open the Power menu."
+                }
+                val ok = service.performGlobalAction(GLOBAL_ACTION_POWER_DIALOG)
+                val msg = if (ok) {
+                    "Opened Power menu — tap Power off or Restart."
+                } else {
+                    "System blocked opening the Power menu on this device."
+                }
+                recordLog("Power Menu", if (ok) "OK" else "FAILED", msg)
+                ok to msg
+            }
+
+        /**
+         * Locks the device screen via GLOBAL_ACTION_LOCK_SCREEN (API 28+), always gated by confirmation.
+         */
+        suspend fun lockScreen(bypassConfirmation: Boolean = false): Pair<Boolean, String> =
+            withContext(Dispatchers.Main) {
+                val service = instance
+                    ?: return@withContext false to "Enable 'Electron AI Touch & Scroll' in Android Accessibility Settings first."
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+                    return@withContext false to "Lock screen requires Android 9 or newer."
+                }
+                if (!bypassConfirmation) {
+                    requestConfirmation(
+                        title = "Lock Screen?",
+                        detail = "Confirm to lock your phone screen now.",
+                        actionName = "Lock Screen"
+                    ) {
+                        lockScreen(bypassConfirmation = true)
+                    }
+                    return@withContext false to "Confirm to lock your screen."
+                }
+                val ok = service.performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+                val msg = if (ok) "Screen locked." else "Could not lock screen."
+                recordLog("Lock Screen", if (ok) "OK" else "FAILED", msg)
+                ok to msg
+            }
 
         /**
          * Reads non-sensitive visible text labels/buttons on the active screen for hands-free awareness.

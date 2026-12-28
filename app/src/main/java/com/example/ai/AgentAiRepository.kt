@@ -478,12 +478,13 @@ class AgentAiRepository {
         }
 
         val livePrompt = buildString {
-            append("[LIVE CALL • \"$honorific\"] ")
-            append("Listen to the Hindi/Hinglish/Bengali/English audio. ")
-            append("If only noise/silence, output ONLY: [NO_SPEECH]. ")
-            append("Otherwise start line 1 with: [HEARD: <exact short transcript>]\n")
-            append("Line 2: Reply in 1-2 crisp spoken sentences (natural phone call style). ")
-            append("If user asks to scroll/swipe/tap/open app/settings/volume/screen share/end call, emit matching ```action JSON block.\n")
+            append("[LIVE CALL • Address user as \"$honorific\"] ")
+            append("Transcribe the user's Hindi/Hinglish/Bengali/English audio accurately. ")
+            append("If ONLY background noise or silence, output ONLY: [NO_SPEECH]. ")
+            append("Otherwise start line 1 with: [HEARD: <exact transcript>]\n")
+            append("Line 2: Give an accurate, direct, helpful spoken answer in the SAME language (2-3 crisp natural sentences, no markdown/bullets/emojis). ")
+            append("Never guess facts; if unsure say so honestly. ")
+            append("If user asks to open an app, scroll/swipe/tap/type, adjust volume, share screen, lock screen, shutdown/restart/power off (use tool 'device.power_menu' and explain Power menu will open after confirmation), or end call, emit the matching ```action JSON block.\n")
             if (isLiveScreenFrame && liveBitmap != null) {
                 append("[SHARED PHONE SCREEN ATTACHED — answer about visible UI, never read passwords/OTPs.]\n")
             }

@@ -24,6 +24,7 @@ object FastLocalCommandMatcher {
         data class Navigate(val action: String) : LocalMatch
         data class TypeText(val text: String) : LocalMatch
         data class CallContact(val target: String) : LocalMatch
+        data class PowerAction(val kind: String) : LocalMatch // "power_menu" or "lock"
     }
 
     private val MULTI_STEP_TOKENS = listOf(
@@ -86,6 +87,26 @@ object FastLocalCommandMatcher {
     private val CALL_PREFIXES = listOf("call ", "dial ", "phone ", "कॉल ", "कॉल करो ", "फ़ोन करो ")
     private val CALL_SUFFIXES = listOf(" ko call karo", " ko call lagao", " ko call", " call karo", " ko phone karo", " को कॉल करो", " को कॉल", " कॉल करो", " को फोन करो")
 
+    private val POWER_MENU_EXACT = setOf(
+        "shutdown", "shut down", "power off", "poweroff", "switch off", "switchoff",
+        "turn off phone", "turn off device", "shut down phone", "shut down device",
+        "power off phone", "power off device", "switch off phone", "switch off device",
+        "phone shutdown", "phone shut down", "phone shutdown karo", "phone shut down karo",
+        "phone power off", "phone power off karo", "phone switch off", "phone switch off karo",
+        "mobile shutdown", "mobile band karo", "phone band karo", "phone band kar do",
+        "device band karo", "device shutdown", "device shutdown karo", "power menu",
+        "open power menu", "restart", "reboot", "restart phone", "reboot phone",
+        "phone restart karo", "phone reboot karo", "mobile restart karo",
+        "शटडाउन", "शट डाउन", "पावर ऑफ", "स्विच ऑफ", "फोन बंद करो", "मोबाइल बंद करो",
+        "फोन शटडाउन करो", "रीस्टार्ट", "रिबूट", "पावर मेनू"
+    )
+
+    private val LOCK_SCREEN_EXACT = setOf(
+        "lock", "lock screen", "lock phone", "lock device", "screen lock",
+        "phone lock karo", "screen lock karo", "mobile lock karo", "lock kar do",
+        "स्क्रीन लॉक", "स्क्रीन लॉक करो", "फोन लॉक करो", "मोबाइल लॉक करो"
+    )
+
     private val WORD_NUMBER_MAP = mapOf(
         "ek" to 1, "one" to 1, "एक" to 1, "once" to 1,
         "do" to 2, "two" to 2, "दो" to 2, "twice" to 2,
@@ -110,10 +131,12 @@ object FastLocalCommandMatcher {
             return null
         }
 
-        // 1. Exact navigation commands
+        // 1. Exact navigation & power commands
         if (cleanedLower in BACK_EXACT) return LocalMatch.Navigate("back")
         if (cleanedLower in HOME_EXACT) return LocalMatch.Navigate("home")
         if (cleanedLower in RECENTS_EXACT) return LocalMatch.Navigate("recents")
+        if (cleanedLower in POWER_MENU_EXACT) return LocalMatch.PowerAction("power_menu")
+        if (cleanedLower in LOCK_SCREEN_EXACT) return LocalMatch.PowerAction("lock")
 
         // 2. Exact scroll commands (with optional "thoda" = half distance and "<N> baar" = repeat count)
         matchScrollCommand(cleanedLower)?.let { return it }
