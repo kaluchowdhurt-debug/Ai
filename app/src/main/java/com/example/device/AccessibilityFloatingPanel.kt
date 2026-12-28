@@ -10,11 +10,13 @@ import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.text.InputType
 import android.text.TextUtils
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -65,6 +67,9 @@ class AccessibilityFloatingPanel(
     private var confirmContainer: LinearLayout? = null
     private var confirmTitleView: TextView? = null
     private var confirmDetailView: TextView? = null
+    private var retryContainer: LinearLayout? = null
+    private var retryTitleView: TextView? = null
+    private var retryDetailView: TextView? = null
     private var pillTitleView: TextView? = null
     private var headerTitleView: TextView? = null
 
@@ -72,6 +77,7 @@ class AccessibilityFloatingPanel(
     private var isAttached = false
     private var speechRecognizer: SpeechRecognizer? = null
     private var isListeningSpeech = false
+    private var speechStartMs = 0L
     private var stateCollectorJob: Job? = null
     private var commandJob: Job? = null
 
@@ -187,21 +193,46 @@ class AccessibilityFloatingPanel(
                 }
             }
             launch {
+                GeminiDeviceAgent.pendingRetry.collect { pending ->
+                    if (pending != null) {
+                        if (!isExpanded) {
+                            isExpanded = true
+                            updateModeVisibility()
+                        }
+                        retryTitleView?.text = "Step Failed (${pending.completedCount}/${pending.totalPlanned})"
+                        retryDetailView?.text = "${pending.failedStepLabel}: ${pending.failureDetail}"
+                        retryContainer?.visibility = View.VISIBLE
+                    } else {
+                        retryContainer?.visibility = View.GONE
+                    }
+                }
+            }
+            launch {
                 GeminiDeviceAgent.status.collect { agentStatus ->
+                    val modeTag = agentStatus.source.ifBlank { "AI" }
                     if (agentStatus.isRunning) {
                         val stepText = if (agentStatus.awaitingConfirmation) {
                             "CONFIRM • ${agentStatus.currentStep}/${agentStatus.maxSteps}"
+                        } else if (agentStatus.awaitingRetryApproval) {
+                            "RETRY? • ${agentStatus.currentStep}/${agentStatus.maxSteps}"
+                        } else if (agentStatus.maxSteps > 0) {
+                            "$modeTag • ${agentStatus.currentStep}/${agentStatus.maxSteps}"
                         } else {
-                            "AI • ${agentStatus.currentStep}/${agentStatus.maxSteps}"
+                            "$modeTag • RUN"
                         }
                         pillTitleView?.text = stepText
-                        headerTitleView?.text = "ELECTRON AI • STEP ${agentStatus.currentStep}/${agentStatus.maxSteps}"
+                        headerTitleView?.text = "ELECTRON $stepText"
                         if (agentStatus.lastStepSummary.isNotBlank()) {
                             logTextView?.text = agentStatus.lastStepSummary
                         }
                     } else {
                         pillTitleView?.text = "Electron"
-                        headerTitleView?.text = "ELECTRON CONTROL • ON"
+                        val timingSuffix = if (agentStatus.totalMs > 0L) {
+                            " • $modeTag ${agentStatus.totalMs}ms"
+                        } else {
+                            " • ON"
+                        }
+                        headerTitleView?.text = "ELECTRON CONTROL$timingSuffix"
                     }
                 }
             }
@@ -368,6 +399,78 @@ class AccessibilityFloatingPanel(
         confirmTitleView = cTitle
         confirmDetailView = cDetail
         panel.addView(confirmBox)
+
+        // Inline Retry / Cancel Card when a planned step fails (no auto-retry)
+        val retryBox = LinearLayout(service).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(Color.parseColor("#FF2A1115"), dp(12), colorCoral, dp(1))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        val rTitle = TextView(service).apply {
+            text = "Step Failed"
+            setTextColor(colorCoral)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val rDetail = TextView(service).apply {
+            text = ""
+            setTextColor(colorTextPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        val rRow = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        val cancelRetryBtn = Button(service).apply {
+            text = "Cancel"
+            isAllCaps = false
+            setTextColor(colorTextPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            background = roundedBg(colorCard, dp(8), colorBorder, dp(1))
+            minHeight = dp(34)
+            minimumHeight = dp(34)
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(8) }
+            setOnClickListener { GeminiDeviceAgent.dismissPendingRetry() }
+        }
+        val approveRetryBtn = Button(service).apply {
+            text = "Retry"
+            isAllCaps = false
+            setTextColor(colorCyanDark)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            background = roundedBg(colorCyan, dp(8))
+            minHeight = dp(34)
+            minimumHeight = dp(34)
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            setOnClickListener {
+                commandJob?.cancel()
+                commandJob = scope.launch {
+                    val res = GeminiDeviceAgent.approveAndRetryPending(service.applicationContext)
+                    if (res != null) {
+                        logTextView?.text = res.finalMessage
+                    }
+                }
+            }
+        }
+        rRow.addView(cancelRetryBtn)
+        rRow.addView(approveRetryBtn)
+        retryBox.addView(rTitle)
+        retryBox.addView(rDetail)
+        retryBox.addView(rRow)
+        retryContainer = retryBox
+        retryTitleView = rTitle
+        retryDetailView = rDetail
+        panel.addView(retryBox)
 
         // Command input row + Run + Mic
         val inputRow = LinearLayout(service).apply {
@@ -608,7 +711,11 @@ class AccessibilityFloatingPanel(
         }
     }
 
-    private fun executeOverlayCommand(rawCommand: String, forceDirect: Boolean = false) {
+    private fun executeOverlayCommand(
+        rawCommand: String,
+        forceDirect: Boolean = false,
+        speechElapsedMs: Long? = null
+    ) {
         val trimmed = rawCommand.trim()
         if (trimmed.isEmpty()) return
 
@@ -620,8 +727,6 @@ class AccessibilityFloatingPanel(
                 return@launch
             }
 
-            // Quick chip taps stay instant zero-latency. Natural/multi-step commands in Hindi,
-            // Hinglish, or English run via Gemini AI Logic function calling (1 step at a time, max 10).
             if (forceDirect && cmd != null) {
                 ElectronTouchAccessibilityService.recordLog("Command", "RUN", trimmed)
                 val action = mapParsedCommandToAction(cmd)
@@ -638,10 +743,11 @@ class AccessibilityFloatingPanel(
                 return@launch
             }
 
-            // Use Firebase AI Logic function calling for all typed/spoken commands
+            // Fast exact Kotlin path first, otherwise single-call Gemini 3.5 Flash-Lite
             val result = GeminiDeviceAgent.runCommand(
                 context = service.applicationContext,
-                userCommand = trimmed
+                userCommand = trimmed,
+                speechElapsedMs = speechElapsedMs
             )
             logTextView?.text = result.finalMessage
         }
@@ -726,6 +832,7 @@ class AccessibilityFloatingPanel(
 
         try {
             stopSpeech()
+            speechStartMs = SystemClock.elapsedRealtime()
             val recognizer = SpeechRecognizer.createSpeechRecognizer(service)
             speechRecognizer = recognizer
             isListeningSpeech = true
@@ -733,8 +840,12 @@ class AccessibilityFloatingPanel(
             micButton?.background = roundedBg(colorCoral, dp(10))
 
             recognizer.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) = Unit
-                override fun onBeginningOfSpeech() = Unit
+                override fun onReadyForSpeech(params: Bundle?) {
+                    speechStartMs = SystemClock.elapsedRealtime()
+                }
+                override fun onBeginningOfSpeech() {
+                    speechStartMs = SystemClock.elapsedRealtime()
+                }
                 override fun onRmsChanged(rmsdB: Float) = Unit
                 override fun onBufferReceived(buffer: ByteArray?) = Unit
                 override fun onEndOfSpeech() = Unit
@@ -742,11 +853,14 @@ class AccessibilityFloatingPanel(
                 override fun onEvent(eventType: Int, params: Bundle?) = Unit
 
                 override fun onError(error: Int) {
+                    val elapsed = (SystemClock.elapsedRealtime() - speechStartMs).coerceAtLeast(0L)
+                    Log.w("ElectronPerf", "overlay_speech_error code=$error ms=$elapsed")
                     stopSpeech()
-                    ElectronTouchAccessibilityService.recordLog("Mic", "FAILED", "Could not recognize speech ($error)")
+                    ElectronTouchAccessibilityService.recordLog("Mic", "FAILED", "Speech error $error (${elapsed}ms)")
                 }
 
                 override fun onResults(results: Bundle?) {
+                    val elapsed = (SystemClock.elapsedRealtime() - speechStartMs).coerceAtLeast(0L)
                     val heard = results
                         ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull()
@@ -754,8 +868,9 @@ class AccessibilityFloatingPanel(
                         .orEmpty()
                     stopSpeech()
                     if (heard.isNotEmpty()) {
+                        Log.d("ElectronPerf", "overlay_speech_result ms=$elapsed text=\"$heard\"")
                         commandInput?.setText(heard)
-                        executeOverlayCommand(heard)
+                        executeOverlayCommand(heard, speechElapsedMs = elapsed)
                     }
                 }
             })
@@ -764,6 +879,10 @@ class AccessibilityFloatingPanel(
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 800L)
             }
             recognizer.startListening(intent)
         } catch (e: Exception) {

@@ -384,7 +384,6 @@ class ElectronBackgroundService : Service() {
                 val historyTurns = priorMessages.map { ChatTurnInput(role = it.role, text = it.content) }
                 val storedMemories = wsRepo.getRecentMemoriesOnce().map { it.fact }
 
-                var earlyDirectExecuted = false
                 var earlyHeardText = ""
                 val rawReply = aiRepo.streamLiveAudioTurn(
                     history = historyTurns,
@@ -395,71 +394,9 @@ class ElectronBackgroundService : Service() {
                     isLiveScreenFrame = ephemeralScreenFrame != null,
                     isLiveCameraFrame = false,
                     onDelta = { partial ->
-                        if (!earlyDirectExecuted) {
-                            val headerMatch = Regex("^\\[HEARD:\\s*([^\\]]+)\\]", RegexOption.IGNORE_CASE).find(partial.trim())
-                            if (headerMatch != null) {
-                                val heard = headerMatch.groupValues[1].trim()
-                                earlyHeardText = heard
-                                val cmd = VoiceCommandParser.parse(heard, isDockCurrentlyVisible = false)
-                                val earlyAction = when (cmd) {
-                                    is VoiceUiCommand.OpenApp ->
-                                        AgentToolAction("app.open", cmd.label, mapOf("name" to cmd.appName))
-                                    is VoiceUiCommand.OpenSettings ->
-                                        AgentToolAction("settings.open", cmd.label, mapOf("name" to cmd.section))
-                                    is VoiceUiCommand.AdjustVolume ->
-                                        AgentToolAction("volume.adjust", cmd.label, mapOf("level" to cmd.level))
-                                    is VoiceUiCommand.ScreenScroll ->
-                                        AgentToolAction(
-                                            "screen.scroll",
-                                            "Scroll ${cmd.direction}",
-                                            mapOf(
-                                                "direction" to cmd.direction,
-                                                "count" to cmd.count.toString(),
-                                                "amount" to cmd.amount
-                                            )
-                                        )
-                                    is VoiceUiCommand.ScreenSwipe ->
-                                        AgentToolAction("screen.swipe", "Swipe ${cmd.direction}", mapOf("direction" to cmd.direction))
-                                    is VoiceUiCommand.KeyboardType ->
-                                        AgentToolAction(
-                                            "keyboard.type",
-                                            "Type Text",
-                                            mapOf("text" to cmd.text, "submit" to cmd.submit.toString())
-                                        )
-                                    is VoiceUiCommand.KeyboardPress ->
-                                        AgentToolAction("keyboard.press", cmd.label, mapOf("key" to cmd.key))
-                                    is VoiceUiCommand.WebSearch ->
-                                        AgentToolAction("browser.search", cmd.label, mapOf("query" to cmd.query, "engine" to cmd.engine))
-                                    is VoiceUiCommand.ScreenTap ->
-                                        AgentToolAction(
-                                            "screen.click",
-                                            if (cmd.targetText.isNullOrBlank()) "Tap Screen" else "Tap ${cmd.targetText}",
-                                            if (cmd.targetText.isNullOrBlank()) mapOf("x_percent" to "50", "y_percent" to "50") else mapOf("target" to cmd.targetText)
-                                        )
-                                    is VoiceUiCommand.ScreenNavigate ->
-                                        AgentToolAction("screen.navigate", "Press ${cmd.action}", mapOf("action" to cmd.action))
-                                    is VoiceUiCommand.CloseApp ->
-                                        AgentToolAction("app.close", "Close App", mapOf("mode" to if (cmd.homeOnly) "home" else "recents_swipe"))
-                                    VoiceUiCommand.ToggleFloatingPanel -> {
-                                        ElectronTouchAccessibilityService.toggleFloatingPanel()
-                                        null
-                                    }
-                                    else -> null
-                                }
-                                if (earlyAction != null) {
-                                    earlyDirectExecuted = true
-                                    serviceScope.launch {
-                                        try {
-                                            val execRes = AutonomousActionEngine.execute(applicationContext, earlyAction, serviceActionCallbacks)
-                                            if (execRes.status == ToolExecutionStatus.PERMISSION_REQUIRED) {
-                                                speaker?.speak("$currentHonorific, screen scroll aur typing ke liye Electron AI Touch and Scroll Accessibility ON kijiye.")
-                                            }
-                                        } catch (e: Exception) {
-                                            Log.w(TAG, "Early live action failed: ${earlyAction.tool}", e)
-                                        }
-                                    }
-                                }
-                            }
+                        val headerMatch = Regex("^\\[HEARD:\\s*([^\\]]+)\\]", RegexOption.IGNORE_CASE).find(partial.trim())
+                        if (headerMatch != null && earlyHeardText.isBlank()) {
+                            earlyHeardText = headerMatch.groupValues[1].trim()
                         }
                         val preview = stripLiveHeaders(partial)
                         if (preview.isNotBlank() && !partial.trim().startsWith("[NO_SPEECH", ignoreCase = true)) {
@@ -536,18 +473,22 @@ class ElectronBackgroundService : Service() {
                     else -> Unit
                 }
 
-                // Execute real device / screen / web actions directly in background (skip duplicates already launched early)
-                val earlyDuplicateTools = setOf(
-                    "app.open", "open_app", "app.close", "settings.open", "open_settings", "volume.adjust",
-                    "screen.scroll", "screen.swipe", "screen.click", "screen.tap", "screen.navigate",
-                    "keyboard.type", "keyboard.press", "browser.search", "web_search"
-                )
+                // Execute real device / screen / web actions once from the final reply, enforcing app-name authorization
                 for (action in actions) {
                     if (action.tool == "live_call.end" || action.tool == "call.end" || action.tool == "live.end") {
                         continue
                     }
-                    if (earlyDirectExecuted && action.tool in earlyDuplicateTools) {
-                        continue
+                    if (action.tool == "app.open" || action.tool == "open_app") {
+                        val reqName = action.params["name"] ?: action.params["app_name"] ?: ""
+                        if (!InstalledAppCache.commandExplicitlyNamesApp(heardTranscript, reqName, null)) {
+                            Log.w(TAG, "Blocked unrequested app.open=$reqName for heard=\"$heardTranscript\"")
+                            ElectronTouchAccessibilityService.recordLog(
+                                "open_app",
+                                "BLOCKED",
+                                "Command did not name \"$reqName\""
+                            )
+                            continue
+                        }
                     }
                     try {
                         val execRes = AutonomousActionEngine.execute(applicationContext, action, serviceActionCallbacks)

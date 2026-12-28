@@ -9,9 +9,11 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.AlarmClock
 import android.provider.MediaStore
 import android.provider.Settings
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -118,10 +120,11 @@ object AutonomousActionEngine {
         action: AgentToolAction,
         callbacks: JarvisHostCallbacks? = null
     ): ToolExecutionResult {
+        val actionStart = SystemClock.elapsedRealtime()
         if (launchesExternalActivity(action.tool)) {
             callbacks?.onSuppressNextReturnGreeting()
         }
-        return when (action.tool) {
+        val result = when (action.tool) {
             // Internet & Browser
             "browser.open", "browser.navigate", "open_url" -> executeOpenUrl(context, action)
             "browser.search", "web_search" -> executeWebSearch(context, action)
@@ -212,6 +215,12 @@ object AutonomousActionEngine {
                 detail = "Tool '${action.tool}' is not registered on this Android device."
             )
         }
+        val actionMs = SystemClock.elapsedRealtime() - actionStart
+        Log.d(
+            "ElectronPerf",
+            "action tool=${action.tool} status=${result.status.name} ms=$actionMs detail=${result.detail.take(80)}"
+        )
+        return result
     }
 
     private fun accessibilityRequiredResult(
@@ -572,248 +581,51 @@ object AutonomousActionEngine {
     }
 
     private fun executeOpenApp(context: Context, action: AgentToolAction): ToolExecutionResult {
-        val appName = (action.params["app"] ?: action.params["name"] ?: "").trim().lowercase()
-        if (appName.isBlank()) {
-            return ToolExecutionResult(action.tool, action.label, ToolExecutionStatus.FAILED, "No app name specified.")
+        val rawAppName = (action.params["app"] ?: action.params["name"] ?: "").trim()
+        if (rawAppName.isBlank()) {
+            return ToolExecutionResult(action.tool, action.label, ToolExecutionStatus.FAILED, "Which app should I open?")
         }
 
-        val packageCandidates = when {
-            appName.contains("whatsapp") -> listOf("com.whatsapp", "com.whatsapp.w4b")
-            appName.contains("youtube") || appName == "yt" -> listOf("com.google.android.youtube")
-            appName.contains("instagram") || appName == "insta" -> listOf("com.instagram.android")
-            appName.contains("chrome") -> listOf("com.android.chrome")
-            appName.contains("gmail") -> listOf("com.google.android.gm")
-            appName.contains("map") -> listOf("com.google.android.apps.maps")
-            appName.contains("telegram") -> listOf("org.telegram.messenger", "org.telegram.messenger.web")
-            appName.contains("facebook") || appName == "fb" -> listOf("com.facebook.katana", "com.facebook.lite")
-            appName.contains("spotify") -> listOf("com.spotify.music")
-            appName.contains("play store") || appName == "playstore" -> listOf("com.android.vending")
-            appName.contains("snapchat") -> listOf("com.snapchat.android")
-            appName.contains("twitter") || appName == "x" -> listOf("com.twitter.android")
-            appName.contains("linkedin") -> listOf("com.linkedin.android")
-            appName.contains("netflix") -> listOf("com.netflix.mediaclient")
-            appName.contains("hotstar") -> listOf("in.startv.hotstar")
-            appName.contains("jiocinema") || appName.contains("jio cinema") -> listOf("com.jio.media.ondemand")
-            appName.contains("jiotv") || appName.contains("jio tv") -> listOf("com.jio.jioplay.tv")
-            appName.contains("flipkart") -> listOf("com.flipkart.android")
-            appName.contains("amazon") -> listOf("in.amazon.mShop.android.shopping")
-            appName.contains("meesho") -> listOf("com.meesho.supply")
-            appName.contains("gpay") || appName.contains("google pay") -> listOf("com.google.android.apps.nbu.paisa.user")
-            appName.contains("phonepe") || appName.contains("phone pe") -> listOf("com.phonepe.app")
-            appName.contains("paytm") -> listOf("net.one97.paytm")
-            appName.contains("chatgpt") -> listOf("com.openai.chatgpt")
-            appName.contains("calculator") || appName.contains("calc") -> listOf(
-                "com.google.android.calculator",
-                "com.coloros.calculator",
-                "com.sec.android.app.popupcalculator",
-                "com.miui.calculator"
-            )
-            appName.contains("calendar") -> listOf("com.google.android.calendar")
-            appName.contains("clock") || appName.contains("alarm") -> listOf(
-                "com.google.android.deskclock",
-                "com.coloros.alarmclock"
-            )
-            appName.contains("message") || appName.contains("sms") -> listOf("com.google.android.apps.messaging")
-            appName.contains("phone") || appName.contains("dialer") -> listOf("com.google.android.dialer")
-            appName.contains("gallery") || appName.contains("photo") -> listOf(
-                "com.google.android.apps.photos",
-                "com.coloros.gallery3d"
-            )
-            appName.contains("setting") -> listOf("com.android.settings")
-            appName.contains("camera") -> listOf("com.oplus.camera")
-            appName.contains("note") || appName.contains("keep") -> listOf("com.google.android.keep")
-            appName.contains("drive") || appName.contains("doc") -> listOf("com.google.android.apps.docs")
-            appName.contains("meet") -> listOf("com.google.android.apps.tachyon")
-            appName.contains("zoom") -> listOf("us.zoom.videomeetings")
-            appName.contains("discord") -> listOf("com.discord")
-            else -> emptyList()
-        }
-
-        val pm = context.packageManager
-        for (pkg in packageCandidates) {
-            val launchIntent = pm.getLaunchIntentForPackage(pkg)
-            if (launchIntent != null) {
-                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
-                return launchVerified(
-                    context,
-                    launchIntent,
-                    action,
-                    ToolExecutionStatus.COMPLETED,
-                    "Opened ${action.params["app"] ?: action.params["name"] ?: appName}"
-                )
-            }
-        }
-
-        val categoryIntent: Intent? = when {
-            appName.contains("setting") -> Intent(Settings.ACTION_SETTINGS)
-            appName.contains("camera") -> Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
-            appName.contains("calculator") || appName.contains("calc") ->
-                Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_CALCULATOR)
-            appName.contains("calendar") ->
-                Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_CALENDAR)
-            appName.contains("browser") || appName.contains("chrome") ->
-                Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_BROWSER)
-            appName.contains("email") || appName.contains("mail") || appName.contains("gmail") ->
-                Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_EMAIL)
-            appName.contains("message") || appName.contains("sms") ->
-                Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_MESSAGING)
-            appName.contains("gallery") || appName.contains("photo") ->
-                Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_GALLERY)
-            appName.contains("music") || appName.contains("spotify") ->
-                Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_MUSIC)
-            appName.contains("contact") ->
-                Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_CONTACTS)
-            appName.contains("map") ->
-                Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_MAPS)
-            appName.contains("phone") || appName.contains("dial") || appName.contains("call") ->
-                Intent(Intent.ACTION_DIAL)
-            appName.contains("clock") || appName.contains("alarm") ->
-                Intent(AlarmClock.ACTION_SHOW_ALARMS)
-            else -> null
-        }
-
-        if (categoryIntent != null) {
-            categoryIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            val result = launchVerified(context, categoryIntent, action, ToolExecutionStatus.COMPLETED, "Opened $appName")
-            if (result.success) return result
-        }
-
-        // Dynamic scan across ALL launchable installed apps/APKs (Play-policy-compliant MAIN+LAUNCHER query)
-        val matchedInstalled = findInstalledLaunchableApp(context, appName)
-        if (matchedInstalled != null) {
-            val (pkgName, displayLabel) = matchedInstalled
-            val launchIntent = pm.getLaunchIntentForPackage(pkgName)
-            if (launchIntent != null) {
-                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
-                val result = launchVerified(
-                    context,
-                    launchIntent,
-                    action,
-                    ToolExecutionStatus.COMPLETED,
-                    "Opened $displayLabel"
-                )
-                if (result.success) return result
-            }
-        }
-
-        // Fast browser fallback for major services if the native app isn't installed or visible
-        val webFallbackUrl = when {
-            appName.contains("youtube") || appName == "yt" -> "https://www.youtube.com"
-            appName.contains("instagram") || appName == "insta" -> "https://www.instagram.com"
-            appName.contains("facebook") || appName == "fb" -> "https://www.facebook.com"
-            appName.contains("twitter") || appName == "x" -> "https://x.com"
-            appName.contains("map") -> "https://maps.google.com"
-            appName.contains("gmail") -> "https://mail.google.com"
-            appName.contains("flipkart") -> "https://www.flipkart.com"
-            appName.contains("amazon") -> "https://www.amazon.in"
-            appName.contains("meesho") -> "https://www.meesho.com"
-            appName.contains("chatgpt") -> "https://chatgpt.com"
-            appName.contains("netflix") -> "https://www.netflix.com"
-            appName.contains("spotify") -> "https://open.spotify.com"
-            appName.contains("linkedin") -> "https://www.linkedin.com"
-            else -> null
-        }
-        if (webFallbackUrl != null) {
-            val webIntent = Intent(Intent.ACTION_VIEW, Uri.parse(webFallbackUrl))
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            return launchVerified(context, webIntent, action, ToolExecutionStatus.COMPLETED, "Opened $appName in browser")
-        }
-
-        return ToolExecutionResult(
-            tool = action.tool,
-            label = action.label,
-            status = ToolExecutionStatus.FAILED,
-            detail = "App '$appName' is not installed or accessible on this device."
-        )
-    }
-
-    /**
-     * Dynamically matches any installed launchable app/APK by visible label or package segment
-     * using fuzzy normalization and token scoring so users can open any installed APK by voice.
-     */
-    private fun findInstalledLaunchableApp(
-        context: Context,
-        rawQuery: String
-    ): Pair<String, String>? {
-        val pm = context.packageManager
-        val cleanedQuery = rawQuery
-            .lowercase()
-            .replace(Regex("\\b(app|apk|application|mera|the|open|launch|kholo)\\b"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-            .ifBlank { rawQuery.lowercase().trim() }
-        val compactQuery = cleanedQuery.replace(Regex("[^\\p{L}\\p{N}]"), "")
-        if (compactQuery.length < 2) return null
-
-        val queryTokens = cleanedQuery.split(' ').filter { it.length >= 2 }
-        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val activities = try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.queryIntentActivities(launcherIntent, android.content.pm.PackageManager.ResolveInfoFlags.of(0L))
-            } else {
-                @Suppress("DEPRECATION")
-                pm.queryIntentActivities(launcherIntent, 0)
-            }
-        } catch (_: Exception) {
-            return null
-        }
-
-        var bestPkg: String? = null
-        var bestLabel: String? = null
-        var bestScore = 0
-
-        for (info in activities) {
-            val pkg = info.activityInfo?.packageName ?: continue
-            if (pkg == context.packageName) continue
-            val label = try {
-                info.loadLabel(pm)?.toString()?.trim().orEmpty()
-            } catch (_: Exception) {
-                ""
-            }
-            val lowerLabel = label.lowercase()
-            val compactLabel = lowerLabel.replace(Regex("[^\\p{L}\\p{N}]"), "")
-            val pkgLower = pkg.lowercase()
-            val pkgSegments = pkgLower.split('.')
-
-            var score = 0
-            when {
-                lowerLabel == cleanedQuery || (compactLabel.isNotEmpty() && compactLabel == compactQuery) ->
-                    score = 100
-                lowerLabel.startsWith(cleanedQuery) || (compactLabel.isNotEmpty() && compactLabel.startsWith(compactQuery)) ->
-                    score = 88
-                compactQuery.length >= 3 && compactLabel.contains(compactQuery) ->
-                    score = 78
-                compactQuery.length >= 4 && compactQuery.contains(compactLabel) && compactLabel.length >= 4 ->
-                    score = 72
-                pkgSegments.any { it == compactQuery } ->
-                    score = 80
-                compactQuery.length >= 4 && pkgSegments.any { it.contains(compactQuery) } ->
-                    score = 64
-                queryTokens.isNotEmpty() -> {
-                    val labelWords = lowerLabel.split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }
-                    val hits = queryTokens.count { qt ->
-                        labelWords.any { lw -> lw == qt || lw.startsWith(qt) || (qt.length >= 4 && lw.contains(qt)) } ||
-                            pkgSegments.any { ps -> ps == qt || (qt.length >= 4 && ps.contains(qt)) }
-                    }
-                    if (hits == queryTokens.size) {
-                        score = 75
-                    } else if (hits > 0 && hits * 2 >= queryTokens.size) {
-                        score = 45 + hits * 8
-                    }
+        // Strict cached exact-name or known English/Hinglish/Hindi alias lookup ONLY.
+        // Zero fuzzy guesses and zero browser fallback (confirmed user preference).
+        return when (val match = InstalledAppCache.resolveStrict(context, rawAppName)) {
+            is StrictAppMatchResult.Found -> {
+                val launchIntent = context.packageManager.getLaunchIntentForPackage(match.entry.packageName)
+                if (launchIntent == null) {
+                    ToolExecutionResult(
+                        tool = action.tool,
+                        label = action.label,
+                        status = ToolExecutionStatus.FAILED,
+                        detail = "${match.entry.displayLabel} cannot be launched on this device."
+                    )
+                } else {
+                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                    launchVerified(
+                        context,
+                        launchIntent,
+                        action,
+                        ToolExecutionStatus.COMPLETED,
+                        "Opened ${match.entry.displayLabel}"
+                    )
                 }
             }
-
-            if (score > bestScore || (score == bestScore && score > 0 && label.length < (bestLabel?.length ?: Int.MAX_VALUE))) {
-                bestScore = score
-                bestPkg = pkg
-                bestLabel = label.ifBlank { pkg }
+            is StrictAppMatchResult.Ambiguous -> {
+                val names = match.options.take(4).joinToString(", ") { it.displayLabel }
+                ToolExecutionResult(
+                    tool = action.tool,
+                    label = action.label,
+                    status = ToolExecutionStatus.FAILED,
+                    detail = "Found multiple apps for \"$rawAppName\": $names. Which one should I open?"
+                )
             }
-        }
-
-        return if (bestPkg != null && bestScore >= 50) {
-            bestPkg to (bestLabel ?: bestPkg)
-        } else {
-            null
+            is StrictAppMatchResult.NotFound -> {
+                ToolExecutionResult(
+                    tool = action.tool,
+                    label = action.label,
+                    status = ToolExecutionStatus.FAILED,
+                    detail = "Couldn't find \"$rawAppName\" installed. Say the exact app name."
+                )
+            }
         }
     }
 

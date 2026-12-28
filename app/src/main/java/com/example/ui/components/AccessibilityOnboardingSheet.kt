@@ -288,13 +288,19 @@ fun AccessibilityOnboardingSheet(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            val modeLabel = agentLoopStatus.source.ifBlank { "AI" }
                             Text(
-                                text = "Gemini Agent (Hindi / Hinglish / English)",
+                                text = "Electron Agent ($modeLabel)",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
+                            val rightBadge = if (agentLoopStatus.totalMs > 0L) {
+                                "${agentLoopStatus.currentStep}/${agentLoopStatus.maxSteps} • ${agentLoopStatus.totalMs}ms"
+                            } else {
+                                "${agentLoopStatus.currentStep}/${agentLoopStatus.maxSteps}"
+                            }
                             Text(
-                                text = "${agentLoopStatus.currentStep}/${agentLoopStatus.maxSteps}",
+                                text = rightBadge,
                                 style = MonoBadgeStyle,
                                 color = if (agentLoopStatus.isRunning) ElectricCyan else MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -456,9 +462,9 @@ private fun SafetyBullet(
 @Composable
 private fun ActionLogRow(entry: AccessibilityLogEntry) {
     val badgeColor = when (entry.status) {
-        "OK", "ON" -> AgentEmerald
-        "CONFIRM" -> StudioAmber
-        "BLOCKED", "FAILED", "STOPPED" -> StudioCoral
+        "OK", "ON", "LOCAL", "FINAL" -> AgentEmerald
+        "CONFIRM", "ASK", "RETRY", "AI" -> StudioAmber
+        "BLOCKED", "FAILED", "STOPPED", "429", "APP_CHECK", "TIMEOUT", "ERROR", "CANCELLED" -> StudioCoral
         else -> ElectricCyan
     }
     Row(
@@ -550,6 +556,60 @@ fun SensitiveActionConfirmationDialog(
             TextButton(
                 onClick = onCancel,
                 modifier = Modifier.testTag("cancel_sensitive_action_button")
+            ) {
+                Text("Cancel", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    )
+}
+
+@Composable
+fun PendingRetryStepDialog(
+    pending: com.example.ai.PendingRetryRequest,
+    onRetry: () -> Unit,
+    onCancel: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.StopCircle,
+                contentDescription = null,
+                tint = StudioCoral,
+                modifier = Modifier.size(28.dp)
+            )
+        },
+        title = {
+            Text(
+                text = "Step Failed (${pending.completedCount}/${pending.totalPlanned})",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        },
+        text = {
+            Text(
+                text = "${pending.failedStepLabel} failed: ${pending.failureDetail}\n\nRetry with Gemini?",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = onRetry,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ElectricCyan,
+                    contentColor = ElectricInk
+                ),
+                modifier = Modifier.testTag("retry_failed_step_button")
+            ) {
+                Text("Retry")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onCancel,
+                modifier = Modifier.testTag("cancel_failed_step_retry_button")
             ) {
                 Text("Cancel", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }

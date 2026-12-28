@@ -21,9 +21,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import android.os.SystemClock
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -83,7 +85,22 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Passive logging intentionally disabled: we only act on explicit user commands.
+        // Passive content reading is strictly disabled.
+        // We ONLY bump a lightweight sequence counter so executed actions can resume
+        // immediately once the OS signals a real screen/scroll update (no fixed delays).
+        when (event?.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                val pkg = event.packageName?.toString().orEmpty()
+                if (pkg != packageName) {
+                    _screenChangeVersion.value = _screenChangeVersion.value + 1L
+                    if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                        _windowStateVersion.value = _windowStateVersion.value + 1L
+                    }
+                }
+            }
+        }
     }
 
     override fun onInterrupt() {
@@ -133,6 +150,48 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
 
         private val _stopVersion = MutableStateFlow(0L)
         val stopVersion: StateFlow<Long> = _stopVersion.asStateFlow()
+
+        private val _screenChangeVersion = MutableStateFlow(0L)
+        val screenChangeVersion: StateFlow<Long> = _screenChangeVersion.asStateFlow()
+
+        private val _windowStateVersion = MutableStateFlow(0L)
+        val windowStateVersion: StateFlow<Long> = _windowStateVersion.asStateFlow()
+
+        fun currentScreenVersion(): Long = _screenChangeVersion.value
+
+        fun currentWindowVersion(): Long = _windowStateVersion.value
+
+        /**
+         * Suspends until a real AccessibilityEvent signals the screen changed, or timeoutMs elapses.
+         * Never waits longer than 2000ms by default, and returns immediately on STOP.
+         */
+        suspend fun awaitScreenChange(
+            afterScreenVersion: Long,
+            afterWindowVersion: Long? = null,
+            expectWindowSwitch: Boolean = false,
+            timeoutMs: Long = 2_000L
+        ): Pair<Boolean, Long> {
+            val start = SystemClock.elapsedRealtime()
+            val targetStop = _stopVersion.value
+            val matched = withTimeoutOrNull(timeoutMs.coerceIn(150L, 2_000L)) {
+                if (expectWindowSwitch && afterWindowVersion != null) {
+                    _windowStateVersion.first { ver ->
+                        ver > afterWindowVersion || stopRequested || _stopVersion.value != targetStop
+                    }
+                } else {
+                    _screenChangeVersion.first { ver ->
+                        ver > afterScreenVersion || stopRequested || _stopVersion.value != targetStop
+                    }
+                }
+                !stopRequested && _stopVersion.value == targetStop
+            } ?: false
+            val elapsed = SystemClock.elapsedRealtime() - start
+            Log.d(
+                "ElectronPerf",
+                "wait_screen_change windowSwitch=$expectWindowSwitch changed=$matched ms=$elapsed"
+            )
+            return matched to elapsed
+        }
 
         fun isStopRequested(): Boolean = stopRequested
 
@@ -796,10 +855,12 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
         }
 
         /**
-         * Returns a sanitized, password-free screen snapshot for the Gemini function-calling agent.
-         * Treats every label strictly as passive UI data; password/OTP/PIN/CVV nodes are never read.
+         * Returns a fast, sanitized, password-free snapshot containing ONLY visible
+         * clickable, editable, and scrollable elements (max 50, short labels <= 48 chars).
+         * Logs exact read duration in milliseconds.
          */
         suspend fun readScreenSnapshotForAgent(): AgentScreenSnapshot = withContext(Dispatchers.Main) {
+            val start = SystemClock.elapsedRealtime()
             val service = instance
                 ?: return@withContext AgentScreenSnapshot(
                     accessible = false,
@@ -810,6 +871,8 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                 )
             val roots = service.collectActiveRoots()
             if (roots.isEmpty()) {
+                val elapsed = SystemClock.elapsedRealtime() - start
+                Log.d("ElectronPerf", "screen_read ok=false count=0 ms=$elapsed reason=no_roots")
                 return@withContext AgentScreenSnapshot(
                     accessible = false,
                     packageName = "",
@@ -822,19 +885,21 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             val labels = LinkedHashSet<String>()
             val hasSensitive = booleanArrayOf(false)
             for (root in roots) {
-                collectReadableLabelsForAgent(root, labels, maxItems = 32, hasSensitiveFlag = hasSensitive)
-                if (labels.size >= 32) break
+                collectInteractiveElementsForAgent(root, labels, maxItems = 50, hasSensitiveFlag = hasSensitive)
+                if (labels.size >= 50) break
             }
+            val elapsed = SystemClock.elapsedRealtime() - start
+            Log.d("ElectronPerf", "screen_read ok=true pkg=$pkg count=${labels.size} ms=$elapsed sensitive=${hasSensitive[0]}")
             AgentScreenSnapshot(
                 accessible = true,
                 packageName = pkg,
                 labels = labels.toList(),
                 hasPasswordOrOtpField = hasSensitive[0],
-                note = if (labels.isEmpty()) "Screen has no readable text labels." else "OK"
+                note = if (labels.isEmpty()) "No interactive elements visible." else "OK (${elapsed}ms)"
             )
         }
 
-        private fun collectReadableLabelsForAgent(
+        private fun collectInteractiveElementsForAgent(
             node: AccessibilityNodeInfo?,
             out: MutableSet<String>,
             maxItems: Int,
@@ -846,24 +911,51 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                 return
             }
             if (out.size < maxItems) {
-                val label = node.text?.toString()?.trim()?.takeIf { it.isNotBlank() }
-                    ?: node.contentDescription?.toString()?.trim()?.takeIf { it.isNotBlank() }
-                if (label != null && label.length <= 120) {
-                    val sanitized = label
-                        .replace(Regex("[\\r\\n]+"), " ")
-                        .replace("<", "‹")
-                        .replace(">", "›")
-                        .trim()
-                    if (sanitized.isNotEmpty()) {
-                        val suffix = if (node.isEditable) " [input]" else ""
-                        out.add("$sanitized$suffix")
+                val isInteractive = node.isClickable || node.isEditable || node.isScrollable
+                if (isInteractive) {
+                    val rawLabel = node.text?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                        ?: node.contentDescription?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                        ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isEditable) {
+                            node.hintText?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                        } else {
+                            null
+                        }
+                        ?: findFirstChildShortLabel(node)
+                    val clean = rawLabel
+                        ?.replace(Regex("[\\r\\n]+"), " ")
+                        ?.replace("<", "‹")
+                        ?.replace(">", "›")
+                        ?.trim()
+                        ?.take(48)
+                        .orEmpty()
+                    val roleTag = when {
+                        node.isEditable -> "input"
+                        node.isScrollable -> "scroll"
+                        else -> "btn"
+                    }
+                    if (clean.isNotEmpty()) {
+                        out.add("[$roleTag] $clean")
+                    } else if (node.isScrollable) {
+                        out.add("[scroll] container")
                     }
                 }
             }
             for (i in 0 until node.childCount) {
-                collectReadableLabelsForAgent(node.getChild(i), out, maxItems, hasSensitiveFlag)
+                collectInteractiveElementsForAgent(node.getChild(i), out, maxItems, hasSensitiveFlag)
                 if (out.size >= maxItems && hasSensitiveFlag[0]) break
             }
+        }
+
+        private fun findFirstChildShortLabel(node: AccessibilityNodeInfo): String? {
+            val count = node.childCount.coerceAtMost(6)
+            for (i in 0 until count) {
+                val child = node.getChild(i) ?: continue
+                if (!child.isVisibleToUser || isSensitiveNode(child)) continue
+                val t = child.text?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                    ?: child.contentDescription?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                if (t != null) return t.take(48)
+            }
+            return null
         }
 
         private fun findBestMatchingNode(

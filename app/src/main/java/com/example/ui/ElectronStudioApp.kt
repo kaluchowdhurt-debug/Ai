@@ -147,6 +147,7 @@ fun ElectronStudioApp(
     val isAccessibilityOverlayVisible by ElectronTouchAccessibilityService.isOverlayVisible.collectAsState()
     val accessibilityActionLog by ElectronTouchAccessibilityService.actionLog.collectAsState()
     val geminiAgentStatus by com.example.ai.GeminiDeviceAgent.status.collectAsState()
+    val pendingRetryStep by com.example.ai.GeminiDeviceAgent.pendingRetry.collectAsState()
     val pendingSensitiveConfirmation by ElectronTouchAccessibilityService.pendingConfirmation.collectAsState()
     val actionResultsByMessageId by viewModel.actionResultsByMessageId.collectAsState()
 
@@ -482,6 +483,10 @@ fun ElectronStudioApp(
         VoiceController(
             context = context,
             onFinalTranscript = { transcript ->
+                if (com.example.device.FastLocalCommandMatcher.matchExact(transcript) != null) {
+                    viewModel.submitVoiceQuery(transcript)
+                    return@VoiceController
+                }
                 when (val command = VoiceCommandParser.parse(transcript, isDockCurrentlyVisible = latestDockVisible)) {
                     VoiceUiCommand.OpenTextComposer -> {
                         viewModel.setCommandDockMode(CommandDockMode.TEXT_INPUT)
@@ -1226,6 +1231,14 @@ fun ElectronStudioApp(
                 onCancel = {
                     ElectronTouchAccessibilityService.cancelPendingAction()
                 }
+            )
+        }
+
+        pendingRetryStep?.let { pending ->
+            com.example.ui.components.PendingRetryStepDialog(
+                pending = pending,
+                onRetry = { viewModel.retryPendingDeviceStep() },
+                onCancel = { viewModel.dismissPendingDeviceRetry() }
             )
         }
 

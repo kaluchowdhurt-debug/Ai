@@ -15,7 +15,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.RecognitionListener
+import android.util.Log
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
@@ -925,10 +927,12 @@ class VoiceController(
         suppressRecognizerBeepBriefly(durationMs = 2000L)
 
         var submittedResult = false
+        var speechStartMs = SystemClock.elapsedRealtime()
         val recognizer = SpeechRecognizer.createSpeechRecognizer(appContext)
         speechRecognizer = recognizer
         recognizer.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
+                speechStartMs = SystemClock.elapsedRealtime()
                 // Keep beep muted briefly past onReadyForSpeech so delayed OEM chimes are swallowed completely
                 scheduleBeepRestoreAfterReady(delayMs = 380L)
                 _state.value = _state.value.copy(
@@ -939,7 +943,9 @@ class VoiceController(
                 )
             }
 
-            override fun onBeginningOfSpeech() {}
+            override fun onBeginningOfSpeech() {
+                speechStartMs = SystemClock.elapsedRealtime()
+            }
 
             override fun onRmsChanged(rmsdB: Float) {
                 val normalized = ((rmsdB + 2f) / 12f).coerceIn(0.08f, 1f)
@@ -955,26 +961,14 @@ class VoiceController(
 
             override fun onError(error: Int) {
                 suppressRecognizerBeepBriefly(durationMs = 680L)
-                val rescuedPartial = _state.value.partialTranscript.trim()
-                val canRescue = !submittedResult &&
-                    rescuedPartial.isNotBlank() &&
-                    (error == SpeechRecognizer.ERROR_NO_MATCH ||
-                        error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
-                        error == SpeechRecognizer.ERROR_CLIENT)
-
-                if (canRescue) {
-                    submittedResult = true
-                    consecutiveFalseWakes = 0
-                    restoreAllMutedStreamsImmediately()
-                    _state.value = _state.value.copy(
-                        isListening = false,
-                        audioLevel = 0f,
-                        partialTranscript = "",
-                        statusNotice = null
-                    )
-                    onFinalTranscript(rescuedPartial)
-                    return
-                }
+                val elapsed = (SystemClock.elapsedRealtime() - speechStartMs).coerceAtLeast(0L)
+                Log.w("ElectronPerf", "speech_error code=$error ms=$elapsed")
+                // Never execute partial transcripts on error; act strictly on final onResults only.
+                ElectronTouchAccessibilityService.recordLog(
+                    "Speech",
+                    "ERROR",
+                    "code=$error (${elapsed}ms) — ignored partial"
+                )
 
                 lastSilentTimeoutAtMs = System.currentTimeMillis()
                 consecutiveFalseWakes = (consecutiveFalseWakes + 1).coerceAtMost(4)
@@ -1009,12 +1003,12 @@ class VoiceController(
 
             override fun onResults(results: Bundle?) {
                 if (submittedResult) return
+                val elapsed = (SystemClock.elapsedRealtime() - speechStartMs).coerceAtLeast(0L)
                 val best = results
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
                     ?.trim()
                     .orEmpty()
-                    .ifBlank { _state.value.partialTranscript.trim() }
                 _state.value = _state.value.copy(
                     isListening = false,
                     audioLevel = 0f,
@@ -1024,8 +1018,15 @@ class VoiceController(
                 if (best.isNotBlank()) {
                     submittedResult = true
                     consecutiveFalseWakes = 0
+                    Log.d("ElectronPerf", "speech_result ms=$elapsed text=\"$best\"")
+                    ElectronTouchAccessibilityService.recordLog(
+                        "Speech",
+                        "FINAL",
+                        "${elapsed}ms: ${best.take(40)}"
+                    )
                     onFinalTranscript(best)
                 } else if (continuousListeningActive && !isAgentBusy && _state.value.handsFreeEnabled) {
+                    Log.d("ElectronPerf", "speech_result empty ms=$elapsed")
                     lastSilentTimeoutAtMs = System.currentTimeMillis()
                     consecutiveFalseWakes = (consecutiveFalseWakes + 1).coerceAtMost(4)
                     scheduleSilentVadStandby(delayMs = 520L)
@@ -1058,9 +1059,9 @@ class VoiceController(
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 6500L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 4500L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 30000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 800L)
         }
         recognizer.startListening(intent)
     }

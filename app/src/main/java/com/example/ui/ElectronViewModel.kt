@@ -217,6 +217,9 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             workspaceRepository.ensureSeedWorkflows()
         }
+        viewModelScope.launch {
+            com.example.device.InstalledAppCache.warmUpAsync(getApplication<Application>().applicationContext)
+        }
     }
 
     fun markPreparingGreeting() {
@@ -375,6 +378,60 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
         }
         if (wasExecutingActions) {
             _events.tryEmit(WorkspaceEvent.Toast("Execution stopped"))
+        }
+    }
+
+    fun dismissPendingDeviceRetry() {
+        com.example.ai.GeminiDeviceAgent.dismissPendingRetry()
+    }
+
+    fun retryPendingDeviceStep() {
+        activeChatJob?.cancel()
+        activeChatJob = viewModelScope.launch {
+            val appContext = getApplication<Application>().applicationContext
+            _isExecutingActions.value = true
+            _streamState.value = AgentStreamState.Streaming("Retrying failed step…")
+            try {
+                val res = com.example.ai.GeminiDeviceAgent.approveAndRetryPending(
+                    context = appContext,
+                    honorific = _currentHonorific.value,
+                    callbacks = jarvisCallbacks,
+                    onStepUpdate = { status ->
+                        val preview = if (status.currentStep > 0) {
+                            "Step ${status.currentStep}/${status.maxSteps}: ${status.lastStepSummary}"
+                        } else {
+                            status.lastStepSummary.ifBlank { "Retrying…" }
+                        }
+                        _streamState.value = AgentStreamState.Streaming(preview)
+                    }
+                ) ?: return@launch
+
+                val sessionId = _activeSessionId.value ?: workspaceRepository.createSession(
+                    title = "Retry Action",
+                    workflowTag = "Phone Agent"
+                ).also { _activeSessionId.value = it }
+
+                val actionBlocks = res.executedActions.joinToString("\n") { act ->
+                    "```action\n{\"tool\":\"${act.tool}\",\"label\":\"${act.label.replace("\"", "'")}\"}\n```"
+                }
+                val fullReply = if (actionBlocks.isNotBlank()) "${res.finalMessage}\n$actionBlocks" else res.finalMessage
+                val savedMsgId = workspaceRepository.addMessage(sessionId = sessionId, role = "agent", content = fullReply)
+                if (res.toolResults.isNotEmpty()) {
+                    _actionResultsByMessageId.value = _actionResultsByMessageId.value + (savedMsgId to res.toolResults)
+                }
+                _streamState.value = if (res.errorMessage != null) {
+                    AgentStreamState.Error(
+                        message = res.errorMessage,
+                        retryPrompt = null
+                    )
+                } else {
+                    _events.tryEmit(WorkspaceEvent.SpeakQuick(res.finalMessage))
+                    AgentStreamState.Idle
+                }
+            } finally {
+                _isExecutingActions.value = false
+                activeChatJob = null
+            }
         }
     }
 
@@ -690,16 +747,20 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
         explicitWorkflowTag: String? = null,
         ephemeralLiveFrame: Bitmap? = null
     ) {
-        if (_streamState.value is AgentStreamState.Thinking || _streamState.value is AgentStreamState.Streaming) {
-            ephemeralLiveFrame?.recycle()
-            return
-        }
         val promptText = _composerText.value.trim()
         val attachedUri = _pendingImageUri.value
         val attachedFile = _pendingFile.value
         if (promptText.isEmpty() && attachedUri == null && attachedFile == null) {
             ephemeralLiveFrame?.recycle()
             return
+        }
+
+        // A new command always cancels/preempts the previous running command.
+        if (_streamState.value is AgentStreamState.Thinking ||
+            _streamState.value is AgentStreamState.Streaming ||
+            com.example.ai.GeminiDeviceAgent.status.value.isRunning
+        ) {
+            cancelActiveResponse()
         }
 
         val workflow = _activeWorkflow.value
@@ -710,26 +771,59 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
 
         activeChatJob?.cancel()
         activeChatJob = viewModelScope.launch {
-            // Instant zero-latency local fast-path for opening apps, settings, volume, live call & screen share!
             if (attachedUri == null && attachedFile == null && ephemeralLiveFrame == null && promptText.isNotBlank()) {
+                // 1. Whole-command exact matcher runs in Kotlin with ZERO AI call (EN / Hinglish / Hindi script)
+                val exactLocal = com.example.device.FastLocalCommandMatcher.matchExact(promptText)
+                if (exactLocal != null) {
+                    val appContext = getApplication<Application>().applicationContext
+                    val sessionId = _activeSessionId.value ?: workspaceRepository.createSession(
+                        title = promptText.take(36),
+                        workflowTag = explicitWorkflowTag ?: "Quick Action"
+                    ).also { _activeSessionId.value = it }
+                    workspaceRepository.addMessage(sessionId = sessionId, role = "user", content = promptText)
+                    _isExecutingActions.value = true
+                    try {
+                        val agentResult = com.example.ai.GeminiDeviceAgent.runCommand(
+                            context = appContext,
+                            userCommand = promptText,
+                            honorific = _currentHonorific.value,
+                            callbacks = jarvisCallbacks
+                        )
+                        val actionBlocks = agentResult.executedActions.joinToString("\n") { act ->
+                            "```action\n{\"tool\":\"${act.tool}\",\"label\":\"${act.label.replace("\"", "'")}\"}\n```"
+                        }
+                        val fullReply = if (actionBlocks.isNotBlank()) {
+                            "${agentResult.finalMessage}\n$actionBlocks"
+                        } else {
+                            agentResult.finalMessage
+                        }
+                        val savedMsgId = workspaceRepository.addMessage(
+                            sessionId = sessionId,
+                            role = "agent",
+                            content = fullReply
+                        )
+                        if (agentResult.toolResults.isNotEmpty()) {
+                            _actionResultsByMessageId.value =
+                                _actionResultsByMessageId.value + (savedMsgId to agentResult.toolResults)
+                        }
+                        _streamState.value = AgentStreamState.Idle
+                        if (autoSpeak) {
+                            _events.tryEmit(WorkspaceEvent.SpeakQuick(agentResult.finalMessage))
+                        }
+                    } finally {
+                        _isExecutingActions.value = false
+                        activeChatJob = null
+                    }
+                    return@launch
+                }
+
+                // 2. Non-local system/studio fast commands (live call, screen share, floating panel, settings, volume, search)
                 val quickCmd = com.example.device.VoiceCommandParser.parse(promptText, isDockCurrentlyVisible = false)
                 val fastAction: AgentToolAction? = when (quickCmd) {
-                    is com.example.device.VoiceUiCommand.OpenApp ->
-                        AgentToolAction("app.open", quickCmd.label, mapOf("name" to quickCmd.appName))
                     is com.example.device.VoiceUiCommand.OpenSettings ->
                         AgentToolAction("settings.open", quickCmd.label, mapOf("name" to quickCmd.section))
                     is com.example.device.VoiceUiCommand.AdjustVolume ->
                         AgentToolAction("volume.adjust", quickCmd.label, mapOf("level" to quickCmd.level))
-                    is com.example.device.VoiceUiCommand.ScreenScroll ->
-                        AgentToolAction(
-                            "screen.scroll",
-                            "Scroll ${quickCmd.direction}",
-                            mapOf(
-                                "direction" to quickCmd.direction,
-                                "count" to quickCmd.count.toString(),
-                                "amount" to quickCmd.amount
-                            )
-                        )
                     is com.example.device.VoiceUiCommand.ScreenSwipe ->
                         AgentToolAction("screen.swipe", "Swipe ${quickCmd.direction}", mapOf("direction" to quickCmd.direction))
                     is com.example.device.VoiceUiCommand.KeyboardType ->
@@ -742,14 +836,6 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
                         AgentToolAction("keyboard.press", quickCmd.label, mapOf("key" to quickCmd.key))
                     is com.example.device.VoiceUiCommand.WebSearch ->
                         AgentToolAction("browser.search", quickCmd.label, mapOf("query" to quickCmd.query, "engine" to quickCmd.engine))
-                    is com.example.device.VoiceUiCommand.ScreenTap ->
-                        AgentToolAction(
-                            "screen.click",
-                            if (quickCmd.targetText.isNullOrBlank()) "Tap Screen" else "Tap ${quickCmd.targetText}",
-                            if (quickCmd.targetText.isNullOrBlank()) mapOf("x_percent" to "50", "y_percent" to "50") else mapOf("target" to quickCmd.targetText)
-                        )
-                    is com.example.device.VoiceUiCommand.ScreenNavigate ->
-                        AgentToolAction("screen.navigate", "Press ${quickCmd.action}", mapOf("action" to quickCmd.action))
                     is com.example.device.VoiceUiCommand.CloseApp ->
                         AgentToolAction("app.close", "Close App", mapOf("mode" to if (quickCmd.homeOnly) "home" else "recents_swipe"))
                     com.example.device.VoiceUiCommand.ToggleFloatingPanel -> {
