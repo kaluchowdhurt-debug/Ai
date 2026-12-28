@@ -129,12 +129,7 @@ object AutonomousActionEngine {
 
             // App & Device Control
             "app.open", "open_app" -> executeOpenApp(context, action)
-            "app.close" -> ToolExecutionResult(
-                tool = action.tool,
-                label = action.label,
-                status = ToolExecutionStatus.TOOL_NOT_AVAILABLE,
-                detail = "Android OS security prevents third-party apps from force-closing other apps. Swipe the app away from Recents."
-            )
+            "app.close" -> executeCloseApp(action, callbacks)
             "camera.open" -> executeOpenCamera(context, action)
             "settings.open", "open_settings" -> executeOpenSettings(context, action)
             "volume.adjust" -> executeVolumeAdjust(context, action)
@@ -229,6 +224,23 @@ object AutonomousActionEngine {
             label = action.label,
             status = ToolExecutionStatus.PERMISSION_REQUIRED,
             detail = "Enable 'Electron AI Touch & Scroll' in Android Accessibility Settings to allow screen tap and scroll."
+        )
+    }
+
+    private suspend fun executeCloseApp(
+        action: AgentToolAction,
+        callbacks: JarvisHostCallbacks?
+    ): ToolExecutionResult {
+        if (!ElectronTouchAccessibilityService.isConnected.value) {
+            return accessibilityRequiredResult(action, callbacks)
+        }
+        val mode = (action.params["mode"] ?: "recents_swipe").trim().lowercase()
+        val (ok, detail) = ElectronTouchAccessibilityService.closeActiveApp(goHomeOnly = mode == "home")
+        return ToolExecutionResult(
+            tool = action.tool,
+            label = action.label,
+            status = if (ok) ToolExecutionStatus.COMPLETED else ToolExecutionStatus.FAILED,
+            detail = detail
         )
     }
 

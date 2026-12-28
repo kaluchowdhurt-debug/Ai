@@ -360,11 +360,15 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun cancelActiveResponse() {
-        val wasExecutingActions = activeActionJob?.isActive == true
+        val wasExecutingActions = activeActionJob?.isActive == true ||
+            com.example.ai.GeminiDeviceAgent.status.value.isRunning
         activeChatJob?.cancel()
         activeChatJob = null
         activeActionJob?.cancel()
         activeActionJob = null
+        if (com.example.ai.GeminiDeviceAgent.status.value.isRunning) {
+            com.example.ai.GeminiDeviceAgent.stop()
+        }
         _isExecutingActions.value = false
         if (_streamState.value is AgentStreamState.Thinking || _streamState.value is AgentStreamState.Streaming) {
             _streamState.value = AgentStreamState.Idle
@@ -746,6 +750,12 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
                         )
                     is com.example.device.VoiceUiCommand.ScreenNavigate ->
                         AgentToolAction("screen.navigate", "Press ${quickCmd.action}", mapOf("action" to quickCmd.action))
+                    is com.example.device.VoiceUiCommand.CloseApp ->
+                        AgentToolAction("app.close", "Close App", mapOf("mode" to if (quickCmd.homeOnly) "home" else "recents_swipe"))
+                    com.example.device.VoiceUiCommand.ToggleFloatingPanel -> {
+                        com.example.device.ElectronTouchAccessibilityService.toggleFloatingPanel()
+                        null
+                    }
                     com.example.device.VoiceUiCommand.EnableBackgroundMode ->
                         AgentToolAction("live_call.start", "Start Live Call", emptyMap())
                     com.example.device.VoiceUiCommand.DisableBackgroundMode ->
@@ -780,6 +790,76 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
                         _events.tryEmit(WorkspaceEvent.SpeakQuick(replyText))
                     }
                     activeChatJob = null
+                    return@launch
+                }
+
+                // Multi-step or natural-language phone control command in Hindi / Hinglish / English
+                // (e.g. "YouTube kholo aur neeche scroll karo") -> Firebase AI Logic Function Calling loop!
+                if (isPhoneControlCommand(promptText)) {
+                    if (!ensureFirebaseInitialized()) {
+                        _streamState.value = AgentStreamState.Error(
+                            message = "Firebase config (app/google-services.json) is missing in this APK build. Tap 'Import Config' below to load google-services.json.",
+                            retryPrompt = promptText,
+                            isMissingFirebaseConfig = true
+                        )
+                        return@launch
+                    }
+                    val appContext = getApplication<Application>().applicationContext
+                    val sessionId = _activeSessionId.value ?: workspaceRepository.createSession(
+                        title = promptText.take(36),
+                        workflowTag = explicitWorkflowTag ?: "Phone Agent"
+                    ).also { _activeSessionId.value = it }
+                    workspaceRepository.addMessage(sessionId = sessionId, role = "user", content = promptText)
+
+                    _isExecutingActions.value = true
+                    _streamState.value = AgentStreamState.Streaming("Reading screen…")
+                    try {
+                        val agentResult = com.example.ai.GeminiDeviceAgent.runCommand(
+                            context = appContext,
+                            userCommand = promptText,
+                            honorific = _currentHonorific.value,
+                            callbacks = jarvisCallbacks,
+                            onStepUpdate = { status ->
+                                val preview = if (status.currentStep > 0) {
+                                    "Step ${status.currentStep}/${status.maxSteps}: ${status.lastStepSummary}"
+                                } else {
+                                    status.lastStepSummary.ifBlank { "Thinking…" }
+                                }
+                                _streamState.value = AgentStreamState.Streaming(preview)
+                            }
+                        )
+                        val actionBlocks = agentResult.executedActions.joinToString("\n") { act ->
+                            "```action\n{\"tool\":\"${act.tool}\",\"label\":\"${act.label.replace("\"", "'")}\"}\n```"
+                        }
+                        val fullReply = if (actionBlocks.isNotBlank()) {
+                            "${agentResult.finalMessage}\n$actionBlocks"
+                        } else {
+                            agentResult.finalMessage
+                        }
+                        val savedMsgId = workspaceRepository.addMessage(
+                            sessionId = sessionId,
+                            role = "agent",
+                            content = fullReply
+                        )
+                        if (agentResult.toolResults.isNotEmpty()) {
+                            _actionResultsByMessageId.value =
+                                _actionResultsByMessageId.value + (savedMsgId to agentResult.toolResults)
+                        }
+                        if (agentResult.errorMessage != null) {
+                            _streamState.value = AgentStreamState.Error(
+                                message = agentResult.errorMessage,
+                                retryPrompt = promptText
+                            )
+                        } else {
+                            _streamState.value = AgentStreamState.Idle
+                            if (autoSpeak) {
+                                _events.tryEmit(WorkspaceEvent.SpeakQuick(agentResult.finalMessage))
+                            }
+                        }
+                    } finally {
+                        _isExecutingActions.value = false
+                        activeChatJob = null
+                    }
                     return@launch
                 }
             }
@@ -939,6 +1019,30 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
 
     fun dismissStreamError() {
         _streamState.value = AgentStreamState.Idle
+    }
+
+    private fun isPhoneControlCommand(rawPrompt: String): Boolean {
+        val text = rawPrompt.lowercase().trim()
+        if (text.length < 4) return false
+        val isNonControlPrompt = listOf(
+            "program", "code ", "coding", "c++", "cpp", "python", "java ", "kotlin",
+            "javascript", "html", "css", "sql", "function likho", "algorithm", "debug", "bug",
+            "what is ", "who is ", "why ", "explain ", "essay", "story", "poem", "caption",
+            "letter", "application likho", "kya hai", "kaun hai", "kaise banaye", "meaning of"
+        ).any { text.contains(it) }
+        if (isNonControlPrompt) return false
+
+        val phoneKeywords = listOf(
+            "scroll", "scrol", "swipe", "tap ", "click ", "press ", "open ", "launch ",
+            "kholo", "khol ", "kholna", "band karo", "close app", "close this", "home screen",
+            "go home", "go back", "recents", "notification", "quick settings", "read screen",
+            "screen padho", "screen dekho", "type ", "neeche", "niche", "upar", "oopar",
+            "set alarm", "alarm lagao", "set timer", "timer lagao", "volume ", "awaz ", "awaaz ",
+            "camera kholo", "screen par ", "app band", "next reel", "next short",
+            "स्क्रॉल", "खोलो", "बंद करो", "नीचे", "ऊपर", "टैप", "स्वाइप", "स्क्रीन", "टाइप",
+            "वापस", "होम", "वॉल्यूम", "अलार्म", "टाइमर"
+        )
+        return phoneKeywords.any { text.contains(it) }
     }
 
     private suspend fun resolveLiveWebContext(

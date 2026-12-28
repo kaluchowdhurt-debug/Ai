@@ -438,6 +438,12 @@ class ElectronBackgroundService : Service() {
                                         )
                                     is VoiceUiCommand.ScreenNavigate ->
                                         AgentToolAction("screen.navigate", "Press ${cmd.action}", mapOf("action" to cmd.action))
+                                    is VoiceUiCommand.CloseApp ->
+                                        AgentToolAction("app.close", "Close App", mapOf("mode" to if (cmd.homeOnly) "home" else "recents_swipe"))
+                                    VoiceUiCommand.ToggleFloatingPanel -> {
+                                        ElectronTouchAccessibilityService.toggleFloatingPanel()
+                                        null
+                                    }
                                     else -> null
                                 }
                                 if (earlyAction != null) {
@@ -532,7 +538,7 @@ class ElectronBackgroundService : Service() {
 
                 // Execute real device / screen / web actions directly in background (skip duplicates already launched early)
                 val earlyDuplicateTools = setOf(
-                    "app.open", "open_app", "settings.open", "open_settings", "volume.adjust",
+                    "app.open", "open_app", "app.close", "settings.open", "open_settings", "volume.adjust",
                     "screen.scroll", "screen.swipe", "screen.click", "screen.tap", "screen.navigate",
                     "keyboard.type", "keyboard.press", "browser.search", "web_search"
                 )

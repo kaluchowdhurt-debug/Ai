@@ -24,21 +24,62 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
+data class AccessibilityLogEntry(
+    val id: Long,
+    val timestamp: String,
+    val action: String,
+    val status: String,
+    val detail: String
+)
+
+data class PendingSensitiveConfirmation(
+    val id: Long,
+    val title: String,
+    val detail: String,
+    val actionName: String,
+    val execute: suspend () -> Pair<Boolean, String>
+)
+
+data class AgentScreenSnapshot(
+    val accessible: Boolean,
+    val packageName: String,
+    val labels: List<String>,
+    val hasPasswordOrOtpField: Boolean,
+    val note: String
+) {
+    fun toPromptDataBlock(): String {
+        if (!accessible) return "SCREEN_STATUS: $note"
+        val items = if (labels.isEmpty()) "(no readable text labels)" else labels.joinToString(" | ")
+        val pwNote = if (hasPasswordOrOtpField) "\n[PASSWORD/OTP FIELD PRESENT — value hidden and protected]" else ""
+        return "app_package=$packageName\nvisible_elements=$items$pwNote"
+    }
+}
+
 /**
- * Hands-Free Screen Touch, Scroll, Swipe & Navigation Accessibility Service for Electron AI / JARVIS-X PRO.
+ * Hands-Free Screen Touch, Scroll, Swipe, Typing, Close App & Floating Overlay Accessibility Service
+ * for Electron AI / JARVIS-X PRO.
  * Strictly user-opt-in via Android Accessibility Settings with Prominent Disclosure.
- * - Executes real screen taps (by label text or x/y coordinates), smooth scrolling, swiping,
- *   typing into non-password focused fields, and system navigation ONLY on explicit user command.
- * - Strictly skips password/OTP/PIN fields and never passively logs or transmits screen data.
+ * - Executes real screen taps, smooth scrolling, swiping, typing into non-password focused fields,
+ *   opening/closing apps, and system navigation ONLY on explicit user command.
+ * - Strictly skips password/OTP/PIN/CVV fields, asks confirmation before send/pay/delete/install,
+ *   and records a visible action log.
  */
 class ElectronTouchAccessibilityService : AccessibilityService() {
+
+    private var floatingPanel: AccessibilityFloatingPanel? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
         _isConnected.value = true
+        floatingPanel = AccessibilityFloatingPanel(this)
+        recordLog("Service", "ON", "Accessibility service connected")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -46,16 +87,23 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        // No continuous background speech/gestures to interrupt.
+        stopAllActions()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        floatingPanel?.destroy()
+        floatingPanel = null
+        _isOverlayVisible.value = false
         instance = null
         _isConnected.value = false
+        recordLog("Service", "OFF", "Accessibility service disconnected")
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        floatingPanel?.destroy()
+        floatingPanel = null
+        _isOverlayVisible.value = false
         instance = null
         _isConnected.value = false
         super.onDestroy()
@@ -65,12 +113,113 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
         @Volatile
         private var instance: ElectronTouchAccessibilityService? = null
 
+        @Volatile
+        private var stopRequested: Boolean = false
+
+        private val idCounter = AtomicLong(1L)
+        private val timeFormatter = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+
         private val _isConnected = MutableStateFlow(false)
         val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
+
+        private val _isOverlayVisible = MutableStateFlow(false)
+        val isOverlayVisible: StateFlow<Boolean> = _isOverlayVisible.asStateFlow()
+
+        private val _actionLog = MutableStateFlow<List<AccessibilityLogEntry>>(emptyList())
+        val actionLog: StateFlow<List<AccessibilityLogEntry>> = _actionLog.asStateFlow()
+
+        private val _pendingConfirmation = MutableStateFlow<PendingSensitiveConfirmation?>(null)
+        val pendingConfirmation: StateFlow<PendingSensitiveConfirmation?> = _pendingConfirmation.asStateFlow()
+
+        private val _stopVersion = MutableStateFlow(0L)
+        val stopVersion: StateFlow<Long> = _stopVersion.asStateFlow()
+
+        fun isStopRequested(): Boolean = stopRequested
+
+        fun resetStopFlag() {
+            stopRequested = false
+        }
 
         private val SENSITIVE_FIELD_HINTS = listOf(
             "password", "passcode", "pin", "otp", "cvv", "security code", "verification code"
         )
+
+        private val SENSITIVE_ACTION_KEYWORDS = listOf(
+            "send", "bhejo", "bhej do",
+            "pay", "pay now", "payment", "bhugtan", "transfer", "checkout", "buy", "buy now", "purchase", "order",
+            "delete", "remove", "erase", "mita", "hata", "uninstall",
+            "install", "download and install"
+        )
+
+        fun recordLog(action: String, status: String, detail: String) {
+            val entry = AccessibilityLogEntry(
+                id = idCounter.getAndIncrement(),
+                timestamp = timeFormatter.format(Date()),
+                action = action.take(40),
+                status = status.uppercase(Locale.getDefault()),
+                detail = detail.take(140)
+            )
+            _actionLog.value = (listOf(entry) + _actionLog.value).take(60)
+        }
+
+        fun clearActionLog() {
+            _actionLog.value = emptyList()
+        }
+
+        fun isSensitiveActionText(label: String): Boolean {
+            val lower = label.trim().lowercase()
+            if (lower.isEmpty()) return false
+            return SENSITIVE_ACTION_KEYWORDS.any { kw ->
+                if (kw.contains(' ')) lower.contains(kw)
+                else Regex("\\b${Regex.escape(kw)}\\b").containsMatchIn(lower)
+            }
+        }
+
+        fun stopAllActions() {
+            stopRequested = true
+            _stopVersion.value = _stopVersion.value + 1L
+            _pendingConfirmation.value = null
+            instance?.floatingPanel?.stopSpeech()
+            recordLog("STOP", "STOPPED", "All automated actions halted by user")
+        }
+
+        fun showFloatingPanel(): Boolean {
+            val service = instance ?: return false
+            val ok = service.floatingPanel?.show() == true
+            _isOverlayVisible.value = ok
+            if (ok) recordLog("Overlay", "ON", "Floating control panel opened")
+            return ok
+        }
+
+        fun hideFloatingPanel() {
+            instance?.floatingPanel?.hide()
+            _isOverlayVisible.value = false
+            recordLog("Overlay", "OFF", "Floating control panel closed")
+        }
+
+        fun toggleFloatingPanel(): Boolean {
+            return if (_isOverlayVisible.value) {
+                hideFloatingPanel()
+                false
+            } else {
+                showFloatingPanel()
+            }
+        }
+
+        suspend fun confirmPendingAction(): Pair<Boolean, String> {
+            val pending = _pendingConfirmation.value ?: return false to "No pending action."
+            _pendingConfirmation.value = null
+            stopRequested = false
+            val result = pending.execute()
+            recordLog(pending.actionName, if (result.first) "OK" else "FAILED", result.second)
+            return result
+        }
+
+        fun cancelPendingAction() {
+            val pending = _pendingConfirmation.value ?: return
+            _pendingConfirmation.value = null
+            recordLog(pending.actionName, "CANCELLED", "Cancelled by user confirmation")
+        }
 
         fun isEnabled(context: Context): Boolean {
             if (instance != null && _isConnected.value) return true
@@ -140,21 +289,57 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
          * Finds a visible button/item matching targetText and clicks it (falling back to a real
          * gesture tap on its screen bounds if the view isn't directly clickable).
          */
-        suspend fun tapByText(targetText: String): Pair<Boolean, String> = withContext(Dispatchers.Main) {
+        suspend fun tapByText(
+            targetText: String,
+            bypassConfirmation: Boolean = false
+        ): Pair<Boolean, String> = withContext(Dispatchers.Main) {
             val service = instance
                 ?: return@withContext false to "Enable 'Electron AI Touch & Scroll' in Android Accessibility Settings first."
+            stopRequested = false
             val query = targetText.trim()
             if (query.isBlank()) {
                 return@withContext tapAt(50f, 50f, isPercent = true)
             }
 
+            if (!bypassConfirmation && isSensitiveActionText(query)) {
+                _pendingConfirmation.value = PendingSensitiveConfirmation(
+                    id = idCounter.getAndIncrement(),
+                    title = "Confirm Sensitive Tap",
+                    detail = "About to tap \"$query\". Confirm before continuing.",
+                    actionName = "Tap \"$query\""
+                ) {
+                    tapByText(query, bypassConfirmation = true)
+                }
+                recordLog("Tap \"$query\"", "CONFIRM", "Awaiting confirmation (send/pay/delete/install)")
+                return@withContext false to "Confirmation required before tapping \"$query\"."
+            }
+
             val roots = service.collectActiveRoots()
             val matchedNode = roots.firstNotNullOfOrNull { root ->
                 findBestMatchingNode(root, query.lowercase())
-            } ?: return@withContext false to "Could not find \"$query\" on the current screen."
+            } ?: run {
+                recordLog("Tap \"$query\"", "FAILED", "Not found on current screen")
+                return@withContext false to "Could not find \"$query\" on the current screen."
+            }
 
             if (isSensitiveNode(matchedNode)) {
+                recordLog("Tap \"$query\"", "BLOCKED", "Password/OTP/PIN field protected")
                 return@withContext false to "Blocked for security: password/OTP fields cannot be auto-tapped."
+            }
+
+            val matchedLabel = matchedNode.text?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                ?: matchedNode.contentDescription?.toString()?.trim().orEmpty()
+            if (!bypassConfirmation && isSensitiveActionText(matchedLabel)) {
+                _pendingConfirmation.value = PendingSensitiveConfirmation(
+                    id = idCounter.getAndIncrement(),
+                    title = "Confirm Sensitive Action",
+                    detail = "Button \"$matchedLabel\" may send, pay, delete, or install. Confirm?",
+                    actionName = "Tap \"$matchedLabel\""
+                ) {
+                    tapByText(query, bypassConfirmation = true)
+                }
+                recordLog("Tap \"$matchedLabel\"", "CONFIRM", "Awaiting confirmation before action")
+                return@withContext false to "Confirmation required before tapping \"$matchedLabel\"."
             }
 
             // 1. Try native accessibility click on node or clickable ancestor
@@ -163,6 +348,7 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             while (clickable != null && depth < 5) {
                 if (clickable.isClickable && clickable.isEnabled) {
                     if (clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                        recordLog("Tap", "OK", "Tapped \"$query\"")
                         return@withContext true to "Tapped \"$query\""
                     }
                     break
@@ -177,9 +363,11 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             if (!bounds.isEmpty && bounds.centerX() > 0 && bounds.centerY() > 0) {
                 val ok = service.dispatchTapGesture(bounds.centerX().toFloat(), bounds.centerY().toFloat())
                 if (ok) {
+                    recordLog("Tap", "OK", "Touched \"$query\" at (${bounds.centerX()}, ${bounds.centerY()})")
                     return@withContext true to "Touched \"$query\" at (${bounds.centerX()}, ${bounds.centerY()})"
                 }
             }
+            recordLog("Tap", "FAILED", "Found \"$query\" but tap failed")
             false to "Found \"$query\" but could not perform tap."
         }
 
@@ -218,8 +406,13 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                 AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
             }
 
+            stopRequested = false
             var completed = 0
             for (step in 0 until count) {
+                if (stopRequested) {
+                    recordLog("Scroll $label", "STOPPED", "Stopped after $completed step(s)")
+                    return@withContext false to "Scroll stopped by user."
+                }
                 val bestContainer = service.findBestScrollableNode(
                     isVertical = isVertical,
                     actionId = nodeAction,
@@ -291,8 +484,11 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
 
             if (completed > 0) {
                 val suffix = if (completed > 1) " ($completed×)" else ""
-                true to "Scrolled $label$suffix"
+                val msg = "Scrolled $label$suffix"
+                recordLog("Scroll", "OK", msg)
+                true to msg
             } else {
+                recordLog("Scroll", "FAILED", "Could not scroll $label")
                 false to "Could not scroll this screen further."
             }
         }
@@ -324,6 +520,7 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             }
 
             val ok = service.dispatchSwipeGesture(startX, startY, endX, endY, durationMs = 280L)
+            recordLog("Swipe", if (ok) "OK" else "FAILED", if (ok) "Swiped $label" else "Swipe gesture cancelled")
             if (ok) true to "Swiped $label" else false to "Swipe gesture was cancelled."
         }
 
@@ -352,9 +549,13 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             }
 
             val focused = targetNode
-                ?: return@withContext false to "No text field found on screen. Tap an input or search box first."
+                ?: run {
+                    recordLog("Type", "FAILED", "No text field found on screen")
+                    return@withContext false to "No text field found on screen. Tap an input or search box first."
+                }
 
             if (isSensitiveNode(focused)) {
+                recordLog("Type", "BLOCKED", "Password/OTP/PIN field protected")
                 return@withContext false to "Blocked for security: cannot auto-type into password/OTP fields."
             }
 
@@ -383,6 +584,7 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             }
 
             if (!typedOk) {
+                recordLog("Type", "FAILED", "Active field rejected text input")
                 return@withContext false to "Active field did not accept text input."
             }
 
@@ -391,43 +593,75 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                 val refreshed = service.findBestEditableNode() ?: focused
                 val submitted = service.submitActiveInput(refreshed)
                 val suffix = if (submitted) " & submitted" else ""
-                true to "Typed \"${text.take(40)}\"$suffix"
+                val msg = "Typed \"${text.take(40)}\"$suffix"
+                recordLog("Type", "OK", msg)
+                true to msg
             } else {
-                true to "Typed \"${text.take(40)}\""
+                val msg = "Typed \"${text.take(40)}\""
+                recordLog("Type", "OK", msg)
+                true to msg
             }
         }
 
         /**
          * Performs real editable-field keyboard actions: enter/search/send/submit,
          * backspace/delete, clear, select_all, copy, paste.
+         * "send" always asks for confirmation before executing.
          */
-        suspend fun performKeyAction(rawKey: String): Pair<Boolean, String> = withContext(Dispatchers.Main) {
+        suspend fun performKeyAction(
+            rawKey: String,
+            bypassConfirmation: Boolean = false
+        ): Pair<Boolean, String> = withContext(Dispatchers.Main) {
             val service = instance
                 ?: return@withContext false to "Enable 'Electron AI Touch & Scroll' in Android Accessibility Settings first."
             val key = rawKey.trim().lowercase()
+            if (key == "send" && !bypassConfirmation) {
+                _pendingConfirmation.value = PendingSensitiveConfirmation(
+                    id = idCounter.getAndIncrement(),
+                    title = "Confirm Send",
+                    detail = "About to trigger Send on the current screen. Confirm?",
+                    actionName = "Press Send"
+                ) {
+                    performKeyAction("send", bypassConfirmation = true)
+                }
+                recordLog("Press Send", "CONFIRM", "Awaiting confirmation before send")
+                return@withContext false to "Confirmation required before sending."
+            }
             val focused = service.findBestEditableNode()
 
             when {
                 key in setOf("enter", "search", "send", "go", "submit", "done") -> {
-                    val ok = if (focused != null) {
-                        service.submitActiveInput(focused)
-                    } else {
-                        service.clickSubmitButtonByLabel()
+                    val allowSensitiveSubmit = key == "send" && bypassConfirmation
+                    val ok = when {
+                        allowSensitiveSubmit -> {
+                            service.clickSubmitButtonByLabel(allowSensitive = true) ||
+                                (focused != null && service.submitActiveInput(focused, allowSensitive = true))
+                        }
+                        focused != null -> service.submitActiveInput(focused, allowSensitive = false)
+                        else -> service.clickSubmitButtonByLabel(allowSensitive = false)
                     }
+                    recordLog("Key $key", if (ok) "OK" else "FAILED", if (ok) "Pressed $key" else "Action not found")
                     if (ok) true to "Pressed $key" else false to "Could not find Enter/Send/Search action on screen."
                 }
                 key in setOf("clear", "delete_all", "erase") -> {
                     if (focused == null) return@withContext false to "No text field active to clear."
-                    if (isSensitiveNode(focused)) return@withContext false to "Blocked for security: password/OTP field."
+                    if (isSensitiveNode(focused)) {
+                        recordLog("Clear", "BLOCKED", "Password/OTP field protected")
+                        return@withContext false to "Blocked for security: password/OTP field."
+                    }
                     val args = Bundle().apply {
                         putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
                     }
                     val ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                    recordLog("Clear", if (ok) "OK" else "FAILED", if (ok) "Cleared text field" else "Clear failed")
                     if (ok) true to "Cleared text field" else false to "Could not clear active text field."
                 }
                 key in setOf("backspace", "delete") -> {
                     if (focused == null) return@withContext false to "No text field active."
-                    if (isSensitiveNode(focused)) return@withContext false to "Blocked for security: password/OTP field."
+                    if (isSensitiveNode(focused)) {
+                        recordLog("Backspace", "BLOCKED", "Password/OTP field protected")
+                        return@withContext false to "Blocked for security: password/OTP field."
+                    }
                     val current = focused.text?.toString().orEmpty()
                     if (current.isEmpty()) return@withContext true to "Field already empty"
                     val shortened = current.dropLast(1)
@@ -435,6 +669,7 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                         putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, shortened)
                     }
                     val ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                    recordLog("Backspace", if (ok) "OK" else "FAILED", "Deleted last character")
                     if (ok) true to "Deleted last character" else false to "Could not delete character."
                 }
                 key == "select_all" -> {
@@ -445,21 +680,80 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                         putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, len)
                     }
                     val ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, args)
+                    recordLog("Select All", if (ok) "OK" else "FAILED", "Selected all text")
                     if (ok) true to "Selected all text" else false to "Could not select text."
                 }
                 key == "copy" -> {
                     if (focused == null) return@withContext false to "No text field active."
-                    if (isSensitiveNode(focused)) return@withContext false to "Blocked for security: password/OTP field."
+                    if (isSensitiveNode(focused)) {
+                        recordLog("Copy", "BLOCKED", "Password/OTP field protected")
+                        return@withContext false to "Blocked for security: password/OTP field."
+                    }
                     val ok = focused.performAction(AccessibilityNodeInfo.ACTION_COPY)
+                    recordLog("Copy", if (ok) "OK" else "FAILED", "Copied text")
                     if (ok) true to "Copied text" else false to "Could not copy text."
                 }
                 key == "paste" -> {
                     if (focused == null) return@withContext false to "No text field active."
-                    if (isSensitiveNode(focused)) return@withContext false to "Blocked for security: password/OTP field."
+                    if (isSensitiveNode(focused)) {
+                        recordLog("Paste", "BLOCKED", "Password/OTP field protected")
+                        return@withContext false to "Blocked for security: password/OTP field."
+                    }
                     val ok = focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                    recordLog("Paste", if (ok) "OK" else "FAILED", "Pasted from clipboard")
                     if (ok) true to "Pasted from clipboard" else false to "Clipboard empty or paste rejected."
                 }
                 else -> false to "Key action '$rawKey' is not supported."
+            }
+        }
+
+        /**
+         * Closes the currently active app by opening Recents and swiping the top app card away,
+         * falling back cleanly to Home if requested or if the swipe cannot complete.
+         */
+        suspend fun closeActiveApp(goHomeOnly: Boolean = false): Pair<Boolean, String> = withContext(Dispatchers.Main) {
+            val service = instance
+                ?: return@withContext false to "Enable 'Electron AI Touch & Scroll' in Android Accessibility Settings first."
+            stopRequested = false
+
+            if (goHomeOnly) {
+                val homeOk = service.performGlobalAction(GLOBAL_ACTION_HOME)
+                recordLog("Close App", if (homeOk) "OK" else "FAILED", "Went to Home screen")
+                return@withContext if (homeOk) true to "Returned to Home screen" else false to "Could not go Home."
+            }
+
+            val dm = service.resources.displayMetrics
+            val w = dm.widthPixels.toFloat().coerceAtLeast(100f)
+            val h = dm.heightPixels.toFloat().coerceAtLeast(100f)
+
+            val recentsOk = service.performGlobalAction(GLOBAL_ACTION_RECENTS)
+            if (!recentsOk) {
+                val homeOk = service.performGlobalAction(GLOBAL_ACTION_HOME)
+                recordLog("Close App", if (homeOk) "OK" else "FAILED", "Recents unavailable, returned Home")
+                return@withContext if (homeOk) true to "Returned to Home screen" else false to "Could not close app."
+            }
+
+            delay(480L)
+            if (stopRequested) {
+                recordLog("Close App", "STOPPED", "Cancelled before swiping app away")
+                return@withContext false to "Close app stopped by user."
+            }
+
+            val swiped = service.dispatchSwipeGesture(
+                startX = w * 0.50f,
+                startY = h * 0.62f,
+                endX = w * 0.50f,
+                endY = h * 0.12f,
+                durationMs = 220L
+            )
+            delay(260L)
+            if (swiped) {
+                recordLog("Close App", "OK", "Opened Recents and swiped app away")
+                true to "Closed app from Recents"
+            } else {
+                service.performGlobalAction(GLOBAL_ACTION_HOME)
+                recordLog("Close App", "OK", "Returned Home after Recents")
+                true to "Returned to Home screen"
             }
         }
 
@@ -478,6 +772,7 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                 else -> GLOBAL_ACTION_BACK to "Back"
             }
             val ok = service.performGlobalAction(globalId)
+            recordLog("Navigate", if (ok) "OK" else "FAILED", "Pressed $label")
             if (ok) true to "Pressed $label" else false to "Could not trigger $label."
         }
 
@@ -497,6 +792,77 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                 false to "No readable text elements found on this screen."
             } else {
                 true to collected.joinToString("\n")
+            }
+        }
+
+        /**
+         * Returns a sanitized, password-free screen snapshot for the Gemini function-calling agent.
+         * Treats every label strictly as passive UI data; password/OTP/PIN/CVV nodes are never read.
+         */
+        suspend fun readScreenSnapshotForAgent(): AgentScreenSnapshot = withContext(Dispatchers.Main) {
+            val service = instance
+                ?: return@withContext AgentScreenSnapshot(
+                    accessible = false,
+                    packageName = "",
+                    labels = emptyList(),
+                    hasPasswordOrOtpField = false,
+                    note = "Accessibility service is OFF."
+                )
+            val roots = service.collectActiveRoots()
+            if (roots.isEmpty()) {
+                return@withContext AgentScreenSnapshot(
+                    accessible = false,
+                    packageName = "",
+                    labels = emptyList(),
+                    hasPasswordOrOtpField = false,
+                    note = "No active screen window accessible."
+                )
+            }
+            val pkg = roots.firstOrNull()?.packageName?.toString().orEmpty()
+            val labels = LinkedHashSet<String>()
+            val hasSensitive = booleanArrayOf(false)
+            for (root in roots) {
+                collectReadableLabelsForAgent(root, labels, maxItems = 32, hasSensitiveFlag = hasSensitive)
+                if (labels.size >= 32) break
+            }
+            AgentScreenSnapshot(
+                accessible = true,
+                packageName = pkg,
+                labels = labels.toList(),
+                hasPasswordOrOtpField = hasSensitive[0],
+                note = if (labels.isEmpty()) "Screen has no readable text labels." else "OK"
+            )
+        }
+
+        private fun collectReadableLabelsForAgent(
+            node: AccessibilityNodeInfo?,
+            out: MutableSet<String>,
+            maxItems: Int,
+            hasSensitiveFlag: BooleanArray
+        ) {
+            if (node == null || !node.isVisibleToUser) return
+            if (isSensitiveNode(node)) {
+                hasSensitiveFlag[0] = true
+                return
+            }
+            if (out.size < maxItems) {
+                val label = node.text?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                    ?: node.contentDescription?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                if (label != null && label.length <= 120) {
+                    val sanitized = label
+                        .replace(Regex("[\\r\\n]+"), " ")
+                        .replace("<", "‹")
+                        .replace(">", "›")
+                        .trim()
+                    if (sanitized.isNotEmpty()) {
+                        val suffix = if (node.isEditable) " [input]" else ""
+                        out.add("$sanitized$suffix")
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) {
+                collectReadableLabelsForAgent(node.getChild(i), out, maxItems, hasSensitiveFlag)
+                if (out.size >= maxItems && hasSensitiveFlag[0]) break
             }
         }
 
@@ -559,6 +925,22 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
 
         private fun isSensitiveNode(node: AccessibilityNodeInfo): Boolean {
             if (node.isPassword) return true
+            val inputType = node.inputType
+            val textVariation = inputType and android.text.InputType.TYPE_MASK_VARIATION
+            val inputClass = inputType and android.text.InputType.TYPE_MASK_CLASS
+            if (inputClass == android.text.InputType.TYPE_CLASS_TEXT && (
+                    textVariation == android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                        textVariation == android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                        textVariation == android.text.InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+                    )
+            ) {
+                return true
+            }
+            if (inputClass == android.text.InputType.TYPE_CLASS_NUMBER &&
+                textVariation == android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            ) {
+                return true
+            }
             val hint = buildString {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     append(node.hintText?.toString().orEmpty()).append(' ')
@@ -779,7 +1161,10 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
         }
     }
 
-    private suspend fun submitActiveInput(node: AccessibilityNodeInfo): Boolean {
+    private suspend fun submitActiveInput(
+        node: AccessibilityNodeInfo,
+        allowSensitive: Boolean = false
+    ): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             try {
                 val ok = node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
@@ -787,11 +1172,15 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             } catch (_: Exception) {
             }
         }
-        return clickSubmitButtonByLabel()
+        return clickSubmitButtonByLabel(allowSensitive = allowSensitive)
     }
 
-    private suspend fun clickSubmitButtonByLabel(): Boolean {
-        val labels = listOf("send", "search", "submit", "go", "post", "enter", "done")
+    private suspend fun clickSubmitButtonByLabel(allowSensitive: Boolean = false): Boolean {
+        val labels = if (allowSensitive) {
+            listOf("send", "search", "submit", "go", "post", "enter", "done")
+        } else {
+            listOf("search", "go", "enter", "done")
+        }
         for (root in collectActiveRoots()) {
             for (lbl in labels) {
                 val match = findBestMatchingNode(root, lbl)

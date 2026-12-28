@@ -34,6 +34,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.HorizontalDivider
@@ -85,11 +86,12 @@ import com.example.device.ElectronTouchAccessibilityService
 import com.example.device.VoiceCommandParser
 import com.example.device.VoiceController
 import com.example.device.VoiceUiCommand
-import com.example.ui.components.AccessibilityTouchDisclosureDialog
+import com.example.ui.components.AccessibilityOnboardingSheet
 import com.example.ui.components.AlwaysOnPermissionsSheet
 import com.example.ui.components.ElectronLaunchIntro
 import com.example.ui.components.ElectronLiveCallFullOverlay
 import com.example.ui.components.ElectronLiveCallMiniBar
+import com.example.ui.components.SensitiveActionConfirmationDialog
 import com.example.ui.components.SpinningElectron3DLogo
 import com.example.ui.screens.AgentChatPane
 import com.example.ui.screens.PlannerNotesPane
@@ -98,6 +100,7 @@ import com.example.ui.screens.WorkspaceSidebarContent
 import com.example.ui.theme.AgentEmerald
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.MonoBadgeStyle
+import com.example.ui.theme.StudioAmber
 import com.example.ui.theme.StudioCoral
 import com.example.ui.theme.StudioHairline
 import com.example.ui.theme.StudioObsidian
@@ -141,6 +144,10 @@ fun ElectronStudioApp(
     val isScreenShareActive by ElectronScreenShareService.isSharing.collectAsState()
     val liveCallCaption = liveCallRuntime.liveCaption
     val isAccessibilityServiceConnected by ElectronTouchAccessibilityService.isConnected.collectAsState()
+    val isAccessibilityOverlayVisible by ElectronTouchAccessibilityService.isOverlayVisible.collectAsState()
+    val accessibilityActionLog by ElectronTouchAccessibilityService.actionLog.collectAsState()
+    val geminiAgentStatus by com.example.ai.GeminiDeviceAgent.status.collectAsState()
+    val pendingSensitiveConfirmation by ElectronTouchAccessibilityService.pendingConfirmation.collectAsState()
     val actionResultsByMessageId by viewModel.actionResultsByMessageId.collectAsState()
 
     val latestHonorific by rememberUpdatedState(currentHonorific)
@@ -614,6 +621,36 @@ fun ElectronStudioApp(
                         }
                     }
 
+                    is VoiceUiCommand.CloseApp -> {
+                        scope.launch {
+                            if (!ElectronTouchAccessibilityService.isConnected.value) {
+                                showAccessibilityDisclosure = true
+                                voiceControllerRef?.speakQuickConfirmation(
+                                    "$latestHonorific, app close karne ke liye Electron AI Touch and Scroll Accessibility ON kijiye."
+                                )
+                            } else {
+                                val (ok, detail) = ElectronTouchAccessibilityService.closeActiveApp(goHomeOnly = command.homeOnly)
+                                if (!ok) snackbarHostState.showSnackbar(detail)
+                            }
+                        }
+                    }
+
+                    VoiceUiCommand.ToggleFloatingPanel -> {
+                        scope.launch {
+                            if (!ElectronTouchAccessibilityService.isConnected.value) {
+                                showAccessibilityDisclosure = true
+                                voiceControllerRef?.speakQuickConfirmation(
+                                    "$latestHonorific, floating control panel ke liye Electron AI Touch and Scroll Accessibility ON kijiye."
+                                )
+                            } else {
+                                val shown = ElectronTouchAccessibilityService.toggleFloatingPanel()
+                                snackbarHostState.showSnackbar(
+                                    if (shown) "Floating Control Panel ON" else "Floating Control Panel OFF"
+                                )
+                            }
+                        }
+                    }
+
                     is VoiceUiCommand.KeyboardType -> {
                         scope.launch {
                             if (!ElectronTouchAccessibilityService.isConnected.value) {
@@ -937,6 +974,7 @@ fun ElectronStudioApp(
                     honorificBadge = if (faceVerified) currentHonorific.uppercase() else null,
                     isBackgroundActive = isBackgroundActive,
                     isScreenShareActive = isScreenShareActive,
+                    isAccessibilityEnabled = isAccessibilityServiceConnected || hasAccessibilityEnabled,
                     showMenuButton = isCompact,
                     isChatSection = activeSection == WorkspaceSection.CHAT,
                     onOpenSidebar = { scope.launch { drawerState.open() } },
@@ -948,6 +986,7 @@ fun ElectronStudioApp(
                         }
                     },
                     onStopScreenShare = { stopScreenShare(false) },
+                    onOpenAccessibilityHub = { showAccessibilityDisclosure = true },
                     onOpenPermissionsHub = { showPermissionsHub = true },
                     onNewSession = { viewModel.startNewSession() }
                 )
@@ -1142,10 +1181,13 @@ fun ElectronStudioApp(
         }
 
         if (showAccessibilityDisclosure) {
-            AccessibilityTouchDisclosureDialog(
-                onOpenSettings = {
+            AccessibilityOnboardingSheet(
+                isServiceEnabled = isAccessibilityServiceConnected || hasAccessibilityEnabled,
+                isOverlayVisible = isAccessibilityOverlayVisible,
+                actionLog = accessibilityActionLog,
+                agentLoopStatus = geminiAgentStatus,
+                onOpenAccessibilitySettings = {
                     skipNextReturnGreeting = true
-                    showAccessibilityDisclosure = false
                     val opened = ElectronTouchAccessibilityService.openAccessibilitySettings(context)
                     if (!opened) {
                         scope.launch {
@@ -1153,7 +1195,37 @@ fun ElectronStudioApp(
                         }
                     }
                 },
+                onToggleFloatingPanel = {
+                    val shown = ElectronTouchAccessibilityService.toggleFloatingPanel()
+                    scope.launch {
+                        snackbarHostState.showSnackbar(
+                            if (shown) "Floating Control Panel ON" else "Floating Control Panel OFF"
+                        )
+                    }
+                },
+                onStopAllActions = {
+                    com.example.ai.GeminiDeviceAgent.stop()
+                    scope.launch { snackbarHostState.showSnackbar("All actions stopped") }
+                },
+                onClearLog = {
+                    ElectronTouchAccessibilityService.clearActionLog()
+                },
                 onDismiss = { showAccessibilityDisclosure = false }
+            )
+        }
+
+        pendingSensitiveConfirmation?.let { pending ->
+            SensitiveActionConfirmationDialog(
+                pending = pending,
+                onConfirm = {
+                    scope.launch {
+                        val (_, detail) = ElectronTouchAccessibilityService.confirmPendingAction()
+                        snackbarHostState.showSnackbar(detail)
+                    }
+                },
+                onCancel = {
+                    ElectronTouchAccessibilityService.cancelPendingAction()
+                }
             )
         }
 
@@ -1194,11 +1266,13 @@ private fun StudioTopChromeBar(
     honorificBadge: String?,
     isBackgroundActive: Boolean,
     isScreenShareActive: Boolean,
+    isAccessibilityEnabled: Boolean,
     showMenuButton: Boolean,
     isChatSection: Boolean,
     onOpenSidebar: () -> Unit,
     onStartOrExpandLiveCall: () -> Unit,
     onStopScreenShare: () -> Unit,
+    onOpenAccessibilityHub: () -> Unit,
     onOpenPermissionsHub: () -> Unit,
     onNewSession: () -> Unit
 ) {
@@ -1309,6 +1383,18 @@ private fun StudioTopChromeBar(
                             color = if (isBackgroundActive) AgentEmerald else ElectricCyan
                         )
                     }
+                }
+                IconButton(
+                    onClick = onOpenAccessibilityHub,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("topbar_accessibility_control_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.TouchApp,
+                        contentDescription = if (isAccessibilityEnabled) "Phone Control ON" else "Phone Control OFF",
+                        tint = if (isAccessibilityEnabled) AgentEmerald else StudioAmber
+                    )
                 }
                 IconButton(
                     onClick = onOpenPermissionsHub,

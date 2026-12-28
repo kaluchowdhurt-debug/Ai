@@ -22,6 +22,8 @@ sealed interface VoiceUiCommand {
     data class ScreenSwipe(val direction: String) : VoiceUiCommand
     data class ScreenTap(val targetText: String?) : VoiceUiCommand
     data class ScreenNavigate(val action: String) : VoiceUiCommand
+    data class CloseApp(val homeOnly: Boolean = false) : VoiceUiCommand
+    data object ToggleFloatingPanel : VoiceUiCommand
     data class KeyboardType(val text: String, val submit: Boolean = false) : VoiceUiCommand
     data class KeyboardPress(val key: String, val label: String) : VoiceUiCommand
     data class WebSearch(val query: String, val engine: String, val label: String) : VoiceUiCommand
@@ -96,9 +98,11 @@ object VoiceCommandParser {
             return VoiceUiCommand.OpenPhotoUpload
         }
 
-        // 6b. Instant Screen Scroll / Swipe / Navigation / Tap / Keyboard / Search / App / Settings / Volume
+        // 6b. Instant Screen Scroll / Swipe / Navigation / Close App / Floating Panel / Tap / Keyboard / Search / App / Settings / Volume
         // Checked BEFORE matchesTextComposer so "screen par hello type karo" or "likho hello" types directly!
         if (!isMultiStepSentence(text, allowOpenKeyword = false)) {
+            parseToggleFloatingPanel(text)?.let { return it }
+            parseCloseApp(text)?.let { return it }
             parseScreenNavigation(text)?.let { return it }
             parseScreenScroll(text)?.let { return it }
             parseScreenSwipe(text)?.let { return it }
@@ -141,14 +145,37 @@ object VoiceCommandParser {
         return false
     }
 
+    private fun parseToggleFloatingPanel(text: String): VoiceUiCommand? {
+        return if (listOf("floating panel", "control panel", "floating control", "overlay panel", "floating button").any { text.contains(it) }) {
+            VoiceUiCommand.ToggleFloatingPanel
+        } else {
+            null
+        }
+    }
+
+    private fun parseCloseApp(text: String): VoiceUiCommand? {
+        return when {
+            text in setOf(
+                "close app", "close this app", "app close", "app band karo", "app band kar do",
+                "is app ko band karo", "app hatao", "kill app", "exit app", "ऐप बंद करो", "অ্যাপ বন্ধ করো"
+            ) -> VoiceUiCommand.CloseApp(homeOnly = false)
+            text in setOf("close app home", "go home close") -> VoiceUiCommand.CloseApp(homeOnly = true)
+            else -> null
+        }
+    }
+
     private fun parseScreenNavigation(text: String): VoiceUiCommand? {
         return when {
             text in setOf("back", "go back", "back jao", "back karo", "piche jao", "peeche jao", "वापस जाओ", "बैक", "পিছনে যাও") ->
                 VoiceUiCommand.ScreenNavigate("back")
-            text in setOf("go home", "home screen", "home jao", "home par jao", "होम जाओ", "হোম স্ক্রিন") ->
+            text in setOf("home", "go home", "home screen", "home jao", "home par jao", "होम", "होम जाओ", "হোম স্ক্রিন") ->
                 VoiceUiCommand.ScreenNavigate("home")
-            text in setOf("recent apps", "recents", "recent kholo", "रीसेंट ऐप्स") ->
+            text in setOf("recent apps", "recents", "recent", "recent kholo", "overview", "रीसेंट ऐप्स") ->
                 VoiceUiCommand.ScreenNavigate("recents")
+            text in setOf("notifications", "notification", "open notifications", "show notifications", "notification kholo", "notification dikhao", "नोटिफिकेशन", "নোটিফিকেশন") ->
+                VoiceUiCommand.ScreenNavigate("notifications")
+            text in setOf("quick settings", "quick setting", "control center", "क्विक सेटिंग") ->
+                VoiceUiCommand.ScreenNavigate("quick_settings")
             else -> null
         }
     }

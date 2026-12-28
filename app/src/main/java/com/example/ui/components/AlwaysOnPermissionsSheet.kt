@@ -240,10 +240,11 @@ fun AlwaysOnPermissionsSheet(
                     HorizontalDivider(color = StudioHairline)
                     PermissionRowItem(
                         icon = Icons.Rounded.TouchApp,
-                        title = "Screen Touch & Scroll (Accessibility)",
-                        subtitle = "Bol kar screen touch, scroll, swipe aur back karne ke liye",
+                        title = "Phone Control & Floating Panel",
+                        subtitle = "Scroll, tap, type, close app, floating STOP panel & action log",
                         granted = hasAccessibilityTouchEnabled,
-                        actionLabel = "ENABLE",
+                        actionLabel = "SETUP",
+                        allowClickWhenGranted = true,
                         testTag = "perm_accessibility_touch_row",
                         onClick = onRequestAccessibilityTouch
                     )
@@ -313,12 +314,13 @@ private fun PermissionRowItem(
     granted: Boolean,
     actionLabel: String,
     testTag: String,
+    allowClickWhenGranted: Boolean = false,
     onClick: () -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = !granted, onClick = onClick)
+            .clickable(enabled = !granted || allowClickWhenGranted, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 12.dp)
             .testTag(testTag),
         verticalAlignment = Alignment.CenterVertically,

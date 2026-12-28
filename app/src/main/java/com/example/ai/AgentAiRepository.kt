@@ -89,13 +89,14 @@ private val ELECTRON_SYSTEM_INSTRUCTION = content {
         - screen.share_stop (turn off Live Screen Share): {"tool":"screen.share_stop","label":"Stop Screen Share"}
         - live_call.start (start persistent all-time background Live Call): {"tool":"live_call.start","label":"Start Live Call"}
         - live_call.end (hang up / cut the ongoing Live Call): {"tool":"live_call.end","label":"End Live Call"}
+        - app.close (close active app via Recents swipe + Home fallback): {"tool":"app.close","mode":"recents_swipe","label":"Close App"}
         - keyboard.type (type into focused field or auto-tap Search bar; never passwords/OTPs): {"tool":"keyboard.type","text":"...","submit":"false","label":"Type Text"} (set submit:"true" to press Enter/Search/Send right after typing)
         - keyboard.press (real editable field key action): {"tool":"keyboard.press","key":"enter","label":"Press Enter"} (key: "enter", "search", "send", "go", "submit", "backspace", "clear", "select_all", "copy", "paste")
 
         ## 3. MULTI-STEP EXECUTION & HONESTY PROTOCOL (STRICT)
         - Break multi-step commands into ordered ```action blocks for every step that has a real registered tool above (for example: open YouTube -> type query with submit:"true" -> scroll down -> tap a visible button).
-        - Screen touch, scroll, swipe, read, navigate, and type tools use the user-opt-in "Electron AI Touch & Scroll" Accessibility Service. If it is not enabled yet, the engine automatically returns PERMISSION REQUIRED and prompts the user to enable it.
-        - NEVER fabricate results or claim COMPLETED for tools that fail or are unavailable (`app.close`, `screen.capture` remain unavailable when not enabled).
+        - Screen touch, scroll, swipe, read, navigate, close app, and type tools use the user-opt-in "Electron AI Touch & Scroll" Accessibility Service. If it is not enabled yet, the engine automatically returns PERMISSION REQUIRED and prompts the user to enable it.
+        - NEVER fabricate results or claim COMPLETED for tools that fail or are unavailable. Always ask user confirmation before send, pay, delete, or install actions.
         - Use accurate status terminology in your concise summary: EXECUTING, COMPLETED, FAILED, PERMISSION REQUIRED, TOOL NOT AVAILABLE, CONFIRMATION REQUIRED.
         - For communication intents (`phone.call`, `sms.send`, `whatsapp.send`, `email.send`), always report CONFIRMATION REQUIRED because the system app opens pre-filled for the user's final tap.
 
