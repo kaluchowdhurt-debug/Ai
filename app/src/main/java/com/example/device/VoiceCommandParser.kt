@@ -201,22 +201,49 @@ object VoiceCommandParser {
     }
 
     private fun matchesEnableBackground(text: String): Boolean {
-        val hasBg = listOf("background", "back ground", "piche", "peeche", "बैकग्राउंड", "ব্যাকগ্রাউন্ড").any { text.contains(it) }
-        val hasOn = listOf(
-            "active", "on", "chalu", "raho", "rahna", "rehna", "run", "start", "enable", "keep", "chalao",
-            "एक्टिव", "ऑन", "चालू", "रहो", "চালু", "অ্যাক্টিভ", "থাকো"
+        val directLiveCall = listOf(
+            "live call", "gemini live", "electron live", "voice call start", "start live",
+            "live mode on", "live mode chalu", "live shuru", "live chalu", "live on karo",
+            "live active", "call mode on", "call start", "call shuru", "call chalu",
+            "call on karo", "call active", "call me active", "call mein active",
+            "all time call", "all-time call", "background call", "hamesha call",
+            "phone call jaisa", "always active call", "always on call",
+            "ek bar command", "ek baar command",
+            "लाइव कॉल", "लाइव चालू", "लाइव एक्टिव", "कॉल एक्टिव", "कॉल चालू", "ऑल टाइम कॉल",
+            "লাইভ কল", "কল চালু", "কল অ্যাক্টিভ"
         ).any { text.contains(it) }
-        val hasOff = listOf("off", "band", "stop", "disable", "बंद", "বন্ধ").any { text.contains(it) }
-        return hasBg && hasOn && !hasOff
+        val hasOff = listOf(
+            "off", "band", "stop", "disable", "cut", "kaat", "kat", "end", "hang up", "hangup",
+            "बंद", "काट", "বন্ধ"
+        ).any { text.contains(it) }
+        if (directLiveCall && !hasOff) return true
+
+        val hasBgOrAllTime = listOf(
+            "background", "back ground", "all time", "all-time", "piche", "peeche",
+            "hamesha", "always", "बैकग्राउंड", "ব্যাকগ্রাউন্ড"
+        ).any { text.contains(it) }
+        val hasCallOrActive = listOf(
+            "active", "on", "chalu", "raho", "rahna", "rehna", "run", "start", "enable", "keep",
+            "chalao", "call", "एक्टिव", "ऑन", "चालू", "रहो", "কॉल", "চালু", "অ্যাক্টিভ", "থাকো"
+        ).any { text.contains(it) }
+        return hasBgOrAllTime && hasCallOrActive && !hasOff
     }
 
     private fun matchesDisableBackground(text: String): Boolean {
+        val directEndCall = listOf(
+            "end call", "cut call", "call cut", "call kaat", "call kat", "kaat do", "kat do",
+            "hang up", "hangup", "disconnect call", "stop live", "end live", "live band",
+            "live off", "live cut", "live khatam", "live close",
+            "कॉल काट", "कॉल बंद", "लाइव बंद", "কল কাটো", "কল বন্ধ", "লাইভ বন্ধ"
+        ).any { text.contains(it) }
+        if (directEndCall) return true
+
         val hasBgOrMic = listOf(
             "background", "back ground", "mic", "mike", "microphone",
             "बैकग्राउंड", "माइक", "ব্যাকগ্রাউন্ড", "মাইক"
         ).any { text.contains(it) }
         val hasOff = listOf(
-            "off", "band", "stop", "disable", "hata", "close", "rok",
+            "off", "band", "stop", "disable", "hata", "close", "rok", "cut", "kaat",
             "बंद", "ऑफ", "বন্ধ"
         ).any { text.contains(it) }
         return hasBgOrMic && hasOff

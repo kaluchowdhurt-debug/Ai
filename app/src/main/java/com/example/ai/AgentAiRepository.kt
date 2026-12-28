@@ -87,6 +87,8 @@ private val ELECTRON_SYSTEM_INSTRUCTION = content {
         - screen.read (read non-sensitive visible labels): {"tool":"screen.read","label":"Read Screen"}
         - screen.share_start (activate Live Screen Share): {"tool":"screen.share_start","label":"Start Screen Share"}
         - screen.share_stop (turn off Live Screen Share): {"tool":"screen.share_stop","label":"Stop Screen Share"}
+        - live_call.start (start persistent all-time background Live Call): {"tool":"live_call.start","label":"Start Live Call"}
+        - live_call.end (hang up / cut the ongoing Live Call): {"tool":"live_call.end","label":"End Live Call"}
         - keyboard.type (type into focused non-password input): {"tool":"keyboard.type","text":"...","label":"Type Text"}
 
         ## 3. MULTI-STEP EXECUTION & HONESTY PROTOCOL (STRICT)
@@ -424,6 +426,87 @@ class AgentAiRepository {
         }
 
         return runWithFallback(primaryChatModel, fallbackChatModel) { model ->
+            val chat = model.startChat(history = geminiHistory)
+            val accumulated = StringBuilder()
+            chat.sendMessageStream(outgoingContent).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) {
+                    accumulated.append(delta)
+                    onDelta(accumulated.toString())
+                }
+            }
+            accumulated.toString()
+        }
+    }
+
+    /**
+     * Ultra-low-latency Gemini Live Call multimodal turn:
+     * Streams raw 16kHz WAV audio (+ optional live shared phone screen or camera frame)
+     * directly to Firebase AI Logic without ever touching Android's SpeechRecognizer.
+     */
+    suspend fun streamLiveAudioTurn(
+        history: List<ChatTurnInput>,
+        audioWavBytes: ByteArray,
+        memoryFacts: List<String>,
+        honorific: String = "Sir",
+        liveBitmap: Bitmap? = null,
+        isLiveScreenFrame: Boolean = false,
+        isLiveCameraFrame: Boolean = false,
+        onDelta: (String) -> Unit
+    ): String {
+        val sanitizedTurns = mutableListOf<ChatTurnInput>()
+        for (turn in history.takeLast(12)) {
+            val cleanText = turn.text.trim()
+            if (cleanText.isEmpty()) continue
+            val role = if (turn.role == "user") "user" else "model"
+            if (sanitizedTurns.isEmpty() && role != "user") continue
+            if (sanitizedTurns.isNotEmpty() && sanitizedTurns.last().role == role) {
+                sanitizedTurns[sanitizedTurns.lastIndex] = ChatTurnInput(role, cleanText)
+            } else {
+                sanitizedTurns.add(ChatTurnInput(role, cleanText))
+            }
+        }
+        if (sanitizedTurns.isNotEmpty() && sanitizedTurns.last().role == "user") {
+            sanitizedTurns.removeAt(sanitizedTurns.lastIndex)
+        }
+        val geminiHistory: List<Content> = sanitizedTurns.map { turn ->
+            content(turn.role) { text(turn.text) }
+        }
+
+        val livePrompt = buildString {
+            append("[ELECTRON LIVE VOICE CALL MODE — ACTIVE]\n")
+            append("You are currently on an ongoing live voice call with the user (address naturally as \"$honorific\").\n")
+            append("Listen carefully to the attached audio clip in Hindi, Hinglish, Bengali, or English:\n")
+            append("1) If the audio contains ONLY background noise, static, breathing, TV/music, or no intelligible human speech directed at you, output ONLY the exact token: [NO_SPEECH]\n")
+            append("2) Otherwise, ALWAYS begin your response with a single first line in this exact format:\n")
+            append("[HEARD: <concise exact transcript of what the user spoke>]\n")
+            append("Then on the next line, give your natural, warm, conversational phone-call reply (1–3 crisp spoken sentences unless the user specifically asked for a code program or detailed breakdown).\n")
+            append("3) If the user asks to open an app, scroll/tap screen, start/stop screen share, or cut/end this live call (e.g., 'call kaat do', 'end call', 'live band karo'), include the matching ```action JSON block (e.g. {\"tool\":\"live_call.end\",\"label\":\"End Live Call\"} or {\"tool\":\"screen.share_start\",\"label\":\"Start Screen Share\"}).\n")
+            if (isLiveScreenFrame && liveBitmap != null) {
+                append("[LIVE SHARED PHONE SCREEN ATTACHED: You can see the user's live phone screen right now. Answer naturally about what is visible on their screen. Never speak out passwords, PINs, or OTPs.]\n")
+            } else if (isLiveCameraFrame && liveBitmap != null) {
+                append("[LIVE FRONT-CAMERA SNAPSHOT ATTACHED: Describe what you see truthfully and naturally.]\n")
+            }
+            if (memoryFacts.isNotEmpty()) {
+                append("[Remembered User Memory:\n")
+                memoryFacts.take(8).forEach { fact ->
+                    append("- ").append(fact).append('\n')
+                }
+                append("]\n")
+            }
+        }
+
+        val outgoingContent: Content = content("user") {
+            inlineData(audioWavBytes, "audio/wav")
+            if (liveBitmap != null) {
+                image(liveBitmap)
+            }
+            text(livePrompt)
+        }
+
+        // Prioritize ultra-fast gemini-3.5-flash-lite (MINIMAL thinking) for real-time call latency,
+        // automatically failing over to gemini-4-hydrogen (LOW thinking) if needed.
+        return runWithFallback(fallbackChatModel, primaryChatModel) { model ->
             val chat = model.startChat(history = geminiHistory)
             val accumulated = StringBuilder()
             chat.sendMessageStream(outgoingContent).collect { chunk ->

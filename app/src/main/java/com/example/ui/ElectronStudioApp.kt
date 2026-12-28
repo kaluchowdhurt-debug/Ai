@@ -32,6 +32,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.DrawerValue
@@ -86,6 +87,8 @@ import com.example.device.VoiceUiCommand
 import com.example.ui.components.AccessibilityTouchDisclosureDialog
 import com.example.ui.components.AlwaysOnPermissionsSheet
 import com.example.ui.components.ElectronLaunchIntro
+import com.example.ui.components.ElectronLiveCallFullOverlay
+import com.example.ui.components.ElectronLiveCallMiniBar
 import com.example.ui.components.SpinningElectron3DLogo
 import com.example.ui.screens.AgentChatPane
 import com.example.ui.screens.PlannerNotesPane
@@ -101,6 +104,8 @@ import kotlinx.coroutines.launch
 
 @Composable
 fun ElectronStudioApp(
+    pendingScreenShareLaunch: Boolean = false,
+    onConsumeScreenShareLaunch: () -> Unit = {},
     viewModel: ElectronViewModel = viewModel()
 ) {
     val context = LocalContext.current
@@ -127,12 +132,18 @@ fun ElectronStudioApp(
     val currentHonorific by viewModel.currentHonorific.collectAsState()
     val faceVerified by viewModel.faceVerified.collectAsStateWithLifecycle()
     val isPreparingGreeting by viewModel.isPreparingGreeting.collectAsState()
-    val isBackgroundActive by ElectronBackgroundService.isRunning.collectAsState()
+    val liveCallRuntime by ElectronBackgroundService.runtimeState.collectAsState()
+    val isBackgroundActive = liveCallRuntime.isRunning
+    val isLiveCallMuted = liveCallRuntime.isMuted
+    val isLiveCallSpeakerOn = liveCallRuntime.isSpeakerOn
+    val liveCallStartTimeMs = liveCallRuntime.callStartTimeMs
     val isScreenShareActive by ElectronScreenShareService.isSharing.collectAsState()
+    val liveCallCaption = liveCallRuntime.liveCaption
     val isAccessibilityServiceConnected by ElectronTouchAccessibilityService.isConnected.collectAsState()
     val actionResultsByMessageId by viewModel.actionResultsByMessageId.collectAsState()
 
     val latestHonorific by rememberUpdatedState(currentHonorific)
+    val latestSessionId by rememberUpdatedState(activeSessionId)
     val latestDockVisible by rememberUpdatedState(
         commandDockMode != CommandDockMode.HIDDEN ||
             pendingImageUri != null ||
@@ -144,6 +155,7 @@ fun ElectronStudioApp(
     var showWorkflowPicker by remember { mutableStateOf(false) }
     var showPermissionsHub by remember { mutableStateOf(false) }
     var showAccessibilityDisclosure by remember { mutableStateOf(false) }
+    var isLiveCallExpanded by remember { mutableStateOf(false) }
     var hasAccessibilityEnabled by remember {
         mutableStateOf(ElectronTouchAccessibilityService.isEnabled(context))
     }
@@ -294,14 +306,25 @@ fun ElectronStudioApp(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasNotificationPermission = granted || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
-        ElectronBackgroundService.start(context)
-        if (pendingBgVoiceConfirm) {
-            pendingBgVoiceConfirm = false
-            voiceControllerRef?.speakQuickConfirmation(
-                "Ji $latestHonorific, background mode active kar diya hai. Ab main background mein bhi aapki baat sunoongi."
-            )
+        val confirmByVoice = pendingBgVoiceConfirm
+        pendingBgVoiceConfirm = false
+        voiceControllerRef?.stopSpeaking()
+        val greeting = if (confirmByVoice) {
+            "Ji $latestHonorific, Electron All-Time Live Call active ho gaya hai. App band karke bhi baat karein, jab tak aap call nahi kaatenge main active rahoongi."
         } else {
-            scope.launch { snackbarHostState.showSnackbar("Background Active mode ON") }
+            null
+        }
+        if (ElectronBackgroundService.start(
+                context = context,
+                sessionId = latestSessionId,
+                honorific = latestHonorific,
+                greeting = greeting
+            )
+        ) {
+            isLiveCallExpanded = true
+        }
+        if (!confirmByVoice) {
+            scope.launch { snackbarHostState.showSnackbar("Electron All-Time Live Call started") }
         }
     }
 
@@ -311,12 +334,14 @@ fun ElectronStudioApp(
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasAudio) {
+            skipNextReturnGreeting = true
+            singleMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             scope.launch {
-                snackbarHostState.showSnackbar("Microphone permission required for Background Active mode.")
+                snackbarHostState.showSnackbar("Microphone permission allow karein Live Call ke liye.")
             }
             if (confirmByVoice) {
                 voiceControllerRef?.speakQuickConfirmation(
-                    "$latestHonorific, background mode ke liye microphone permission allow kijiye."
+                    "$latestHonorific, live call ke liye microphone permission allow kijiye."
                 )
             }
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -329,25 +354,38 @@ fun ElectronStudioApp(
             pendingBgVoiceConfirm = confirmByVoice
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
-            ElectronBackgroundService.start(context)
-            if (confirmByVoice) {
-                voiceControllerRef?.speakQuickConfirmation(
-                    "Ji $latestHonorific, background mode active kar diya hai. Ab main background mein bhi aapki baat sunoongi."
-                )
+            voiceControllerRef?.stopSpeaking()
+            val greeting = if (confirmByVoice) {
+                "Ji $latestHonorific, Electron All-Time Live Call active ho gaya hai. App band karke bhi baat karein, jab tak aap call nahi kaatenge main active rahoongi."
             } else {
-                scope.launch { snackbarHostState.showSnackbar("Background Active mode ON") }
+                null
+            }
+            if (ElectronBackgroundService.start(
+                    context = context,
+                    sessionId = latestSessionId,
+                    honorific = latestHonorific,
+                    greeting = greeting
+                )
+            ) {
+                isLiveCallExpanded = true
+            }
+            if (!confirmByVoice) {
+                scope.launch { snackbarHostState.showSnackbar("Electron All-Time Live Call active") }
             }
         }
     }
 
     val disableBackgroundMode: (Boolean) -> Unit = { confirmByVoice ->
+        isLiveCallExpanded = false
+        voiceControllerRef?.stopSpeaking()
+        viewModel.cancelActiveResponse()
         ElectronBackgroundService.stop(context)
         if (confirmByVoice) {
             voiceControllerRef?.speakQuickConfirmation(
-                "Ji $latestHonorific, background mode band kar diya hai."
+                "Ji $latestHonorific, Electron Live Call kaat diya hai."
             )
         } else {
-            scope.launch { snackbarHostState.showSnackbar("Background Active mode OFF") }
+            scope.launch { snackbarHostState.showSnackbar("Electron Live Call ended") }
         }
     }
 
@@ -365,12 +403,27 @@ fun ElectronStudioApp(
                 data = resultData
             )
             if (started) {
-                if (voiceConfirm) {
-                    voiceControllerRef?.speakQuickConfirmation(
-                        "Ji $latestHonorific, screen share active ho gaya hai. Ab aap kuch bhi puch sakte hain, main aapki live screen dekh kar jawab doongi."
+                // Gemini-Live behavior: starting screen share also keeps the ongoing Live Call connected
+                val alreadyInCall = ElectronBackgroundService.isRunning.value
+                if (!alreadyInCall && hasAudioPermission) {
+                    voiceControllerRef?.stopSpeaking()
+                    ElectronBackgroundService.start(
+                        context = context,
+                        sessionId = latestSessionId,
+                        honorific = latestHonorific,
+                        greeting = if (voiceConfirm) {
+                            "Ji $latestHonorific, screen share aur all-time live call active hai. Ab kisi bhi app mein ja kar pooch sakte hain."
+                        } else {
+                            null
+                        }
                     )
-                } else {
-                    scope.launch { snackbarHostState.showSnackbar("Live Screen Share ON") }
+                } else if (voiceConfirm && !alreadyInCall) {
+                    voiceControllerRef?.speakQuickConfirmation(
+                        "Ji $latestHonorific, screen share aur live call active hai. Ab kisi bhi app mein ja kar pooch sakte hain."
+                    )
+                }
+                if (!voiceConfirm) {
+                    scope.launch { snackbarHostState.showSnackbar("Live Screen Share + Call ON") }
                 }
             } else {
                 scope.launch { snackbarHostState.showSnackbar("Screen Share start nahi ho saka.") }
@@ -430,6 +483,23 @@ fun ElectronStudioApp(
     val latestDisableBackgroundMode by rememberUpdatedState(disableBackgroundMode)
     val latestStartScreenShare by rememberUpdatedState(startScreenShare)
     val latestStopScreenShare by rememberUpdatedState(stopScreenShare)
+
+    // Bidirectional sync between ViewModel chat session and background All-Time Live Call service
+    LaunchedEffect(liveCallRuntime.activeSessionId) {
+        viewModel.syncExternalSessionId(liveCallRuntime.activeSessionId)
+    }
+    LaunchedEffect(isBackgroundActive, activeSessionId, currentHonorific) {
+        if (isBackgroundActive) {
+            ElectronBackgroundService.syncSessionContext(context, activeSessionId, currentHonorific)
+        }
+    }
+    // Honor screen share launch requests forwarded from background voice commands via MainActivity
+    LaunchedEffect(pendingScreenShareLaunch) {
+        if (pendingScreenShareLaunch) {
+            onConsumeScreenShareLaunch()
+            latestStartScreenShare(false)
+        }
+    }
 
     val voiceController = remember(context) {
         VoiceController(
@@ -592,15 +662,18 @@ fun ElectronStudioApp(
     }
     val voiceState by voiceController.state.collectAsState()
 
+    val isAssistantThinkingNow = streamState is AgentStreamState.Thinking || streamState is AgentStreamState.Streaming
+
     // Speaking replies runs its own hardware-AEC barge-in monitor so user can interrupt mid-reply
-    val isAgentBusy = streamState is AgentStreamState.Thinking ||
-        streamState is AgentStreamState.Streaming ||
+    val isAgentBusy = isAssistantThinkingNow ||
         isPreparingGreeting ||
         pendingGreeting != null ||
         voiceState.isSpeakingGreeting
 
-    // Keep Electron silently awake & listening continuously whenever Background Active
-    // or Live Screen Share is ON (across tabs and apps), or while on the Chat screen in foreground.
+    // Exclusive microphone & TTS arbitration:
+    // - When Electron All-Time Live Call is ON -> ElectronBackgroundService exclusively owns mic & TTS
+    //   even across app close, screen lock, or Recents swipe until explicitly hung up.
+    // - When Live Call is OFF -> regular foreground VoiceController handles Chat screen listening.
     LaunchedEffect(
         isAppInForeground,
         isBackgroundActive,
@@ -610,13 +683,18 @@ fun ElectronStudioApp(
         isAgentBusy,
         voiceState.handsFreeEnabled
     ) {
-        val shouldListenContinuously = hasAudioPermission &&
-            voiceState.handsFreeEnabled &&
-            (isBackgroundActive || isScreenShareActive || (isAppInForeground && activeSection == WorkspaceSection.CHAT))
-        voiceController.setContinuousListeningMode(
-            active = shouldListenContinuously,
-            agentBusy = isAgentBusy
-        )
+        if (isBackgroundActive) {
+            voiceController.setContinuousListeningMode(active = false, agentBusy = false)
+        } else {
+            isLiveCallExpanded = false
+            val shouldListenForeground = hasAudioPermission &&
+                voiceState.handsFreeEnabled &&
+                ((isAppInForeground && activeSection == WorkspaceSection.CHAT) || isScreenShareActive)
+            voiceController.setContinuousListeningMode(
+                active = shouldListenForeground,
+                agentBusy = isAgentBusy
+            )
+        }
     }
 
     val triggerEntryGreetingWithCamera: (Boolean) -> Unit = { force ->
@@ -660,7 +738,7 @@ fun ElectronStudioApp(
                         ) == PackageManager.PERMISSION_GRANTED
                     hasAccessibilityEnabled = ElectronTouchAccessibilityService.isEnabled(context)
 
-                    if (skipNextReturnGreeting) {
+                    if (skipNextReturnGreeting || ElectronBackgroundService.isRunning.value) {
                         skipNextReturnGreeting = false
                     } else if (!askedStartupPermissions && (!hasAudio || !hasCamera)) {
                         askedStartupPermissions = true
@@ -712,21 +790,31 @@ fun ElectronStudioApp(
                 is WorkspaceEvent.SuppressNextReturnGreeting -> skipNextReturnGreeting = true
                 is WorkspaceEvent.OpenFilePicker -> latestLaunchFilePicker()
                 is WorkspaceEvent.TriggerVoiceListen -> voiceController.triggerManualListen()
-                is WorkspaceEvent.SpeakQuick -> voiceController.speakQuickConfirmation(event.text)
+                is WorkspaceEvent.SpeakQuick -> {
+                    if (!ElectronBackgroundService.isRunning.value) {
+                        voiceController.speakQuickConfirmation(event.text)
+                    }
+                }
                 is WorkspaceEvent.RequestAccessibilitySetup -> showAccessibilityDisclosure = true
                 is WorkspaceEvent.StartScreenShare -> latestStartScreenShare(false)
                 is WorkspaceEvent.StopScreenShare -> latestStopScreenShare(false)
+                is WorkspaceEvent.StartLiveCall -> latestEnableBackgroundMode(false)
+                is WorkspaceEvent.EndLiveCall -> latestDisableBackgroundMode(false)
             }
         }
     }
 
-    // Handle Android back button for drawer, visible command dock, and secondary workspaces
+    // Handle Android back button for Live Call overlay, drawer, visible command dock, and secondary workspaces
     BackHandler(
-        enabled = drawerState.isOpen ||
+        enabled = (isBackgroundActive && isLiveCallExpanded) ||
+            drawerState.isOpen ||
             activeSection != WorkspaceSection.CHAT ||
             commandDockMode != CommandDockMode.HIDDEN
     ) {
-        if (drawerState.isOpen) {
+        if (isBackgroundActive && isLiveCallExpanded) {
+            // Minimizes to Chat while keeping the Live Call running (just like Gemini Live / Phone Call)
+            isLiveCallExpanded = false
+        } else if (drawerState.isOpen) {
             scope.launch { drawerState.close() }
         } else if (commandDockMode != CommandDockMode.HIDDEN) {
             viewModel.hideCommandDock()
@@ -805,17 +893,42 @@ fun ElectronStudioApp(
                     showMenuButton = isCompact,
                     isChatSection = activeSection == WorkspaceSection.CHAT,
                     onOpenSidebar = { scope.launch { drawerState.open() } },
+                    onStartOrExpandLiveCall = {
+                        if (isBackgroundActive) {
+                            isLiveCallExpanded = true
+                        } else {
+                            enableBackgroundMode(false)
+                        }
+                    },
                     onStopScreenShare = { stopScreenShare(false) },
                     onOpenPermissionsHub = { showPermissionsHub = true },
                     onNewSession = { viewModel.startNewSession() }
                 )
             }
         ) { innerPadding ->
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
             ) {
+                if (isBackgroundActive && !isLiveCallExpanded) {
+                    ElectronLiveCallMiniBar(
+                        callStartTimeMs = liveCallStartTimeMs,
+                        isMuted = isLiveCallMuted,
+                        isScreenShareActive = isScreenShareActive,
+                        onExpand = { isLiveCallExpanded = true },
+                        onToggleMute = { ElectronBackgroundService.toggleMute(context) },
+                        onToggleScreenShare = {
+                            if (isScreenShareActive) stopScreenShare(false) else startScreenShare(false)
+                        },
+                        onEndCall = { disableBackgroundMode(false) }
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                ) {
                 when (activeSection) {
                     WorkspaceSection.CHAT -> {
                         AgentChatPane(
@@ -887,6 +1000,7 @@ fun ElectronStudioApp(
                             onDeleteWorkflow = viewModel::deleteWorkflow
                         )
                     }
+                }
                 }
             }
         }
@@ -1001,6 +1115,41 @@ fun ElectronStudioApp(
             )
         }
 
+        if (isBackgroundActive && isLiveCallExpanded) {
+            ElectronLiveCallFullOverlay(
+                callStartTimeMs = liveCallStartTimeMs,
+                isMuted = isLiveCallMuted,
+                isSpeakerOn = isLiveCallSpeakerOn,
+                isScreenShareActive = isScreenShareActive,
+                audioPhase = liveCallRuntime.audioPhase,
+                audioLevel = liveCallRuntime.audioLevel,
+                isSpeaking = liveCallRuntime.isSpeaking,
+                isThinking = liveCallRuntime.isThinking,
+                liveCaption = liveCallCaption,
+                onToggleScreenShare = {
+                    if (isScreenShareActive) stopScreenShare(false) else startScreenShare(false)
+                },
+                onLookWithCamera = {
+                    scope.launch {
+                        val frame = FrontCameraSnapshotHelper.captureSingleFrame(context, lifecycleOwner)
+                        if (frame != null) {
+                            viewModel.submitLiveVisualVoiceQuery(
+                                "Dekh kar batao mere samne kya hai aur main kya kar raha hoon?",
+                                frame
+                            )
+                        } else {
+                            snackbarHostState.showSnackbar("Camera snapshot nahi mil saka.")
+                        }
+                    }
+                },
+                onToggleSpeaker = { ElectronBackgroundService.toggleSpeaker(context) },
+                onToggleMute = { ElectronBackgroundService.toggleMute(context) },
+                onMinimizeToChat = { isLiveCallExpanded = false },
+                onEndCall = { disableBackgroundMode(false) },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
         if (showLaunchIntro) {
             ElectronLaunchIntro(
                 onFinished = { showLaunchIntro = false },
@@ -1019,6 +1168,7 @@ private fun StudioTopChromeBar(
     showMenuButton: Boolean,
     isChatSection: Boolean,
     onOpenSidebar: () -> Unit,
+    onStartOrExpandLiveCall: () -> Unit,
     onStopScreenShare: () -> Unit,
     onOpenPermissionsHub: () -> Unit,
     onNewSession: () -> Unit
@@ -1067,10 +1217,11 @@ private fun StudioTopChromeBar(
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
                 if (isScreenShareActive) {
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.width(6.dp))
                     Surface(
                         shape = RoundedCornerShape(6.dp),
                         color = StudioCoral.copy(alpha = 0.20f),
@@ -1080,33 +1231,20 @@ private fun StudioTopChromeBar(
                             .testTag("topbar_screen_share_live_pill")
                     ) {
                         Text(
-                            text = "SCREEN LIVE",
+                            text = "SCREEN",
                             style = MonoBadgeStyle,
                             color = StudioCoral,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )
                     }
-                } else if (isBackgroundActive) {
-                    Spacer(Modifier.width(8.dp))
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = AgentEmerald.copy(alpha = 0.16f)
-                    ) {
-                        Text(
-                            text = "BG LIVE",
-                            style = MonoBadgeStyle,
-                            color = AgentEmerald,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                        )
-                    }
-                } else {
-                    Spacer(Modifier.width(8.dp))
+                } else if (!isBackgroundActive) {
+                    Spacer(Modifier.width(6.dp))
                     Surface(
                         shape = RoundedCornerShape(6.dp),
                         color = ElectricCyan.copy(alpha = 0.14f)
                     ) {
                         Text(
-                            text = if (!honorificBadge.isNullOrBlank()) "JARVIS-X • $honorificBadge" else "JARVIS-X",
+                            text = if (!honorificBadge.isNullOrBlank()) "JARVIS • $honorificBadge" else "JARVIS-X",
                             style = MonoBadgeStyle,
                             color = ElectricCyan,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -1116,6 +1254,33 @@ private fun StudioTopChromeBar(
             }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
+                // 1-tap Gemini-Live Call trigger / active call chip
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (isBackgroundActive) AgentEmerald.copy(alpha = 0.22f) else ElectricCyan.copy(alpha = 0.16f),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(onClick = onStartOrExpandLiveCall)
+                        .testTag(if (isBackgroundActive) "topbar_live_call_active_button" else "topbar_start_live_call_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.GraphicEq,
+                            contentDescription = if (isBackgroundActive) "Open Live Call" else "Start Live Call",
+                            tint = if (isBackgroundActive) AgentEmerald else ElectricCyan,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (isBackgroundActive) "ON CALL" else "LIVE",
+                            style = MonoBadgeStyle,
+                            color = if (isBackgroundActive) AgentEmerald else ElectricCyan
+                        )
+                    }
+                }
                 IconButton(
                     onClick = onOpenPermissionsHub,
                     modifier = Modifier

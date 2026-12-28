@@ -106,6 +106,7 @@ class ElectronScreenShareService : Service() {
         }
 
         _isSharing.value = true
+        ElectronBackgroundService.refreshNotification(applicationContext)
         return START_NOT_STICKY
     }
 
@@ -226,6 +227,7 @@ class ElectronScreenShareService : Service() {
     private fun stopScreenShareInternal() {
         teardownProjectionOnly()
         _isSharing.value = false
+        ElectronBackgroundService.refreshNotification(applicationContext)
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (_: Exception) {
@@ -236,6 +238,7 @@ class ElectronScreenShareService : Service() {
     override fun onDestroy() {
         teardownProjectionOnly()
         _isSharing.value = false
+        ElectronBackgroundService.refreshNotification(applicationContext)
         super.onDestroy()
     }
 

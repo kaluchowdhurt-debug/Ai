@@ -8,62 +8,622 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.Person
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.ai.AgentAiRepository
+import com.example.ai.ChatTurnInput
+import com.example.ai.FirebaseRuntimeConfig
+import com.example.data.ElectronDatabase
+import com.example.data.WorkspaceRepository
+import com.google.firebase.FirebaseApp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
-private const val CHANNEL_ID = "electron_background_voice"
+private const val TAG = "ElectronLiveCallSvc"
+private const val CHANNEL_ID = "electron_live_call_v2"
 private const val NOTIFICATION_ID = 4107
 private const val ACTION_STOP_BG = "com.example.device.ACTION_STOP_BACKGROUND"
+private const val ACTION_TOGGLE_MUTE = "com.example.device.ACTION_TOGGLE_LIVE_MUTE"
+private const val ACTION_TOGGLE_SPEAKER = "com.example.device.ACTION_TOGGLE_LIVE_SPEAKER"
+private const val ACTION_REFRESH_CALL = "com.example.device.ACTION_REFRESH_LIVE_CALL"
+private const val EXTRA_SESSION_ID = "extra_live_session_id"
+private const val EXTRA_HONORIFIC = "extra_live_honorific"
+private const val EXTRA_GREETING = "extra_live_greeting"
+
+data class LiveCallRuntimeState(
+    val isRunning: Boolean = false,
+    val isMuted: Boolean = false,
+    val isSpeakerOn: Boolean = true,
+    val callStartTimeMs: Long = 0L,
+    val audioPhase: LiveCallAudioPhase = LiveCallAudioPhase.STOPPED,
+    val audioLevel: Float = 0f,
+    val isSpeaking: Boolean = false,
+    val isThinking: Boolean = false,
+    val liveCaption: String = "",
+    val lastHeardTranscript: String = "",
+    val activeSessionId: Long? = null
+)
 
 /**
- * Play-policy-compliant Foreground Microphone Service that keeps Electron AI's voice engine
- * active while the user switches to other apps, with a transparent persistent notification
- * and one-tap Stop control.
+ * Play-policy-compliant, self-contained All-Time Background Live Call Service (Gemini Live style).
+ *
+ * Once started by a SINGLE command (voice, typed chat, or 1-tap LIVE button), this service owns:
+ * - PowerManager.PARTIAL_WAKE_LOCK so listening/replies continue even with the screen off.
+ * - LiveCallAudioEngine (continuous 16kHz beep-free capture + AEC + barge-in) with auto-recovery watchdog.
+ * - ElectronLiveCallSpeaker (background female multilingual TTS + speakerphone toggle).
+ * - AgentAiRepository + Room WorkspaceRepository (saves heard transcripts & replies directly).
+ * - AutonomousActionEngine (runs real Android actions hands-free in background).
+ *
+ * It stays continuously active across ALL apps and even if MainActivity is closed or swiped away,
+ * until the user explicitly presses End Call (app or notification) or says "call kaat do / end call".
  */
 class ElectronBackgroundService : Service() {
 
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var audioEngine: LiveCallAudioEngine? = null
+    private var speaker: ElectronLiveCallSpeaker? = null
+    private var aiRepository: AgentAiRepository? = null
+    private var workspaceRepository: WorkspaceRepository? = null
+
+    private var activeTurnJob: Job? = null
+    private var stateCollectorsJob: Job? = null
+    private var watchdogJob: Job? = null
+
+    @Volatile
+    private var currentHonorific: String = "Sir"
+
+    @Volatile
+    private var activeSessionId: Long? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        val db = ElectronDatabase.getInstance(applicationContext)
+        workspaceRepository = WorkspaceRepository(applicationContext, db)
+        aiRepository = AgentAiRepository()
+        speaker = ElectronLiveCallSpeaker(applicationContext)
+        audioEngine = LiveCallAudioEngine(
+            context = applicationContext,
+            onUtteranceWavCaptured = { wavBytes ->
+                processLiveUtterance(wavBytes)
+            },
+            onUserBargeIn = {
+                handleBargeIn()
+            }
+        )
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP_BG) {
-            _isRunning.value = false
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP_BG -> {
+                endCallAndCleanup()
+                return START_NOT_STICKY
+            }
+
+            ACTION_TOGGLE_MUTE -> {
+                if (_isRunning.value) {
+                    val nextMuted = !_isMuted.value
+                    _isMuted.value = nextMuted
+                    audioEngine?.setMuted(nextMuted)
+                    _runtimeState.update { it.copy(isMuted = nextMuted) }
+                    updateNotificationIfRunning()
+                }
+                return START_STICKY
+            }
+
+            ACTION_TOGGLE_SPEAKER -> {
+                if (_isRunning.value) {
+                    val nextSpeaker = !_isSpeakerOn.value
+                    _isSpeakerOn.value = nextSpeaker
+                    speaker?.applySpeakerRouting(nextSpeaker)
+                    _runtimeState.update { it.copy(isSpeakerOn = nextSpeaker) }
+                    updateNotificationIfRunning()
+                }
+                return START_STICKY
+            }
+
+            ACTION_REFRESH_CALL -> {
+                if (_isRunning.value) {
+                    syncExternalSettings(intent)
+                    updateNotificationIfRunning()
+                }
+                return START_STICKY
+            }
+        }
+
+        syncExternalSettings(intent)
+
+        val wasAlreadyRunning = _isRunning.value
+        if (!wasAlreadyRunning) {
+            _callStartTimeMs.value = System.currentTimeMillis()
+            _isMuted.value = false
+            _isSpeakerOn.value = true
         }
 
         ensureNotificationChannel()
-        val notification = buildNotification()
+        val notification = buildCallStyleNotification()
 
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                )
+            val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             } else {
-                startForeground(NOTIFICATION_ID, notification)
+                0
             }
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
             _isRunning.value = true
-        } catch (_: Exception) {
-            _isRunning.value = false
-            stopSelf()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start foreground live call service", e)
+            endCallAndCleanup()
             return START_NOT_STICKY
         }
 
+        acquireWakeLock()
+        speaker?.applySpeakerRouting(_isSpeakerOn.value)
+        audioEngine?.setMuted(_isMuted.value)
+        audioEngine?.start()
+        startCollectorsAndWatchdog()
+
+        _runtimeState.update {
+            it.copy(
+                isRunning = true,
+                isMuted = _isMuted.value,
+                isSpeakerOn = _isSpeakerOn.value,
+                callStartTimeMs = _callStartTimeMs.value,
+                activeSessionId = activeSessionId
+            )
+        }
+
+        val greeting = intent?.getStringExtra(EXTRA_GREETING)?.trim().orEmpty()
+        if (!wasAlreadyRunning && greeting.isNotBlank()) {
+            _runtimeState.update { it.copy(liveCaption = greeting) }
+            speaker?.speak(greeting)
+        }
+
+        updateNotificationIfRunning()
         return START_STICKY
     }
 
-    override fun onDestroy() {
+    private fun syncExternalSettings(intent: Intent?) {
+        if (intent == null) return
+        val passedSession = intent.getLongExtra(EXTRA_SESSION_ID, -1L)
+        if (passedSession > 0L) {
+            activeSessionId = passedSession
+            _runtimeState.update { it.copy(activeSessionId = passedSession) }
+        }
+        val passedHonorific = intent.getStringExtra(EXTRA_HONORIFIC)?.trim()
+        if (!passedHonorific.isNullOrBlank()) {
+            currentHonorific = passedHonorific
+        }
+    }
+
+    private fun startCollectorsAndWatchdog() {
+        if (stateCollectorsJob?.isActive != true) {
+            stateCollectorsJob = serviceScope.launch {
+                val engine = audioEngine ?: return@launch
+                val spk = speaker ?: return@launch
+
+                launch {
+                    engine.state.collect { audio ->
+                        val prevPhase = _runtimeState.value.audioPhase
+                        _runtimeState.update {
+                            it.copy(
+                                audioPhase = audio.phase,
+                                audioLevel = audio.audioLevel
+                            )
+                        }
+                        if (prevPhase != audio.phase && _isRunning.value) {
+                            updateNotificationIfRunning()
+                        }
+                    }
+                }
+                launch {
+                    spk.isSpeaking.collect { speaking ->
+                        val thinking = _runtimeState.value.isThinking
+                        engine.setAssistantBusy(speaking = speaking, thinking = thinking)
+                        _runtimeState.update { it.copy(isSpeaking = speaking) }
+                        if (_isRunning.value) {
+                            updateNotificationIfRunning()
+                        }
+                    }
+                }
+            }
+        }
+
+        // Auto-recovery watchdog: keeps mic alive all-time even after OS audio preemption (e.g., phone call ends)
+        if (watchdogJob?.isActive != true) {
+            watchdogJob = serviceScope.launch {
+                while (isActive && _isRunning.value) {
+                    delay(3_000L)
+                    if (_isRunning.value && audioEngine?.state?.value?.isActive == false) {
+                        Log.i(TAG, "Watchdog restarting live call audio engine")
+                        audioEngine?.setMuted(_isMuted.value)
+                        audioEngine?.start()
+                    }
+                    if (_isRunning.value && wakeLock?.isHeld == false) {
+                        acquireWakeLock()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleBargeIn() {
+        activeTurnJob?.cancel()
+        activeTurnJob = null
+        speaker?.stop()
+        _runtimeState.update { it.copy(isThinking = false, isSpeaking = false) }
+        audioEngine?.setAssistantBusy(speaking = false, thinking = false)
+    }
+
+    private fun ensureFirebaseReady(): Boolean {
+        if (FirebaseApp.getApps(applicationContext).isNotEmpty()) return true
+        return try {
+            (FirebaseApp.initializeApp(applicationContext)
+                ?: FirebaseRuntimeConfig.initializeFromSavedConfig(applicationContext)) != null
+        } catch (e: Exception) {
+            Log.e(TAG, "Firebase init failed in background live call", e)
+            false
+        }
+    }
+
+    private val serviceActionCallbacks = object : JarvisHostCallbacks {
+        override fun onRequestFilePicker() {
+            openMainActivity()
+        }
+
+        override fun onRequestSpeechListen() {
+            _isMuted.value = false
+            audioEngine?.setMuted(false)
+            _runtimeState.update { it.copy(isMuted = false) }
+            updateNotificationIfRunning()
+        }
+
+        override fun onRequestSpeechSpeak(text: String) {
+            speaker?.speak(text)
+        }
+
+        override fun onSuppressNextReturnGreeting() = Unit
+
+        override fun onRequestAccessibilitySetup() {
+            ElectronTouchAccessibilityService.openAccessibilitySettings(applicationContext)
+        }
+
+        override fun onRequestStartScreenShare() {
+            openMainActivity(startScreenShare = true)
+        }
+
+        override fun onRequestStopScreenShare() {
+            ElectronScreenShareService.stop(applicationContext)
+            updateNotificationIfRunning()
+        }
+
+        override fun onRequestStartLiveCall() {
+            // Already active!
+        }
+
+        override fun onRequestEndLiveCall() {
+            endCallAndCleanup()
+        }
+    }
+
+    private fun openMainActivity(startScreenShare: Boolean = false) {
+        try {
+            val intent = Intent(applicationContext, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+                if (startScreenShare) {
+                    putExtra(MainActivity.EXTRA_START_SCREEN_SHARE, true)
+                }
+            }
+            startActivity(intent)
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not bring MainActivity to front", e)
+        }
+    }
+
+    private fun processLiveUtterance(wavBytes: ByteArray) {
+        if (!_isRunning.value || _isMuted.value || wavBytes.size < 1024) return
+
+        activeTurnJob?.cancel()
+        activeTurnJob = serviceScope.launch {
+            audioEngine?.setAssistantBusy(speaking = false, thinking = true)
+            _runtimeState.update {
+                it.copy(
+                    isThinking = true,
+                    liveCaption = "Sun raha hoon…"
+                )
+            }
+            updateNotificationIfRunning()
+
+            var ephemeralScreenFrame: Bitmap? = null
+            try {
+                if (!ensureFirebaseReady()) {
+                    val err = "Firebase config missing hai — app khol kar Import Config karein."
+                    _runtimeState.update { it.copy(isThinking = false, liveCaption = err) }
+                    speaker?.speak(err)
+                    return@launch
+                }
+
+                val aiRepo = aiRepository ?: return@launch
+                val wsRepo = workspaceRepository ?: return@launch
+
+                if (ElectronScreenShareService.isSharing.value) {
+                    ephemeralScreenFrame = ElectronScreenShareService.captureCurrentScreenBitmap()
+                }
+
+                val currentSid = activeSessionId
+                val priorMessages = if (currentSid != null) {
+                    wsRepo.getMessagesOnce(currentSid)
+                } else {
+                    emptyList()
+                }
+                val historyTurns = priorMessages.map { ChatTurnInput(role = it.role, text = it.content) }
+                val storedMemories = wsRepo.getRecentMemoriesOnce().map { it.fact }
+
+                val rawReply = aiRepo.streamLiveAudioTurn(
+                    history = historyTurns,
+                    audioWavBytes = wavBytes,
+                    memoryFacts = storedMemories,
+                    honorific = currentHonorific,
+                    liveBitmap = ephemeralScreenFrame,
+                    isLiveScreenFrame = ephemeralScreenFrame != null,
+                    isLiveCameraFrame = false,
+                    onDelta = { partial ->
+                        val preview = stripLiveHeaders(partial)
+                        if (preview.isNotBlank() && !partial.trim().startsWith("[NO_SPEECH", ignoreCase = true)) {
+                            _runtimeState.update {
+                                it.copy(liveCaption = preview.take(200))
+                            }
+                        }
+                    }
+                ).trim()
+
+                if (rawReply.isBlank() || rawReply.startsWith("[NO_SPEECH", ignoreCase = true)) {
+                    _runtimeState.update { it.copy(isThinking = false, liveCaption = "") }
+                    return@launch
+                }
+
+                val (heardTranscript, cleanReply) = parseLiveAudioReply(rawReply)
+                val finalReply = cleanReply.ifBlank { rawReply }
+
+                val directCmd = if (heardTranscript.isNotBlank()) {
+                    VoiceCommandParser.parse(heardTranscript, isDockCurrentlyVisible = false)
+                } else {
+                    null
+                }
+
+                val sessionId = currentSid ?: wsRepo.createSession(
+                    title = heardTranscript.ifBlank { "Electron Live Call" }.take(38),
+                    workflowTag = "Electron Live"
+                ).also { newId ->
+                    activeSessionId = newId
+                    _runtimeState.update { it.copy(activeSessionId = newId) }
+                }
+
+                wsRepo.addMessage(
+                    sessionId = sessionId,
+                    role = "user",
+                    content = heardTranscript.ifBlank { "Live voice message" }
+                )
+
+                wsRepo.addMessage(
+                    sessionId = sessionId,
+                    role = "agent",
+                    content = finalReply
+                )
+
+                val displayCaption = stripActionBlocksForCaption(finalReply)
+                _runtimeState.update {
+                    it.copy(
+                        isThinking = false,
+                        liveCaption = displayCaption,
+                        lastHeardTranscript = heardTranscript
+                    )
+                }
+
+                val actions = AutonomousActionEngine.extractActionsFromReply(finalReply)
+                var endedByCommand = false
+                if (directCmd == VoiceUiCommand.DisableBackgroundMode ||
+                    actions.any { it.tool == "live_call.end" || it.tool == "call.end" || it.tool == "live.end" }
+                ) {
+                    endedByCommand = true
+                }
+
+                when (directCmd) {
+                    VoiceUiCommand.StartScreenShare -> {
+                        if (actions.none { it.tool == "screen.share_start" || it.tool == "screen.share" }) {
+                            openMainActivity(startScreenShare = true)
+                        }
+                    }
+
+                    VoiceUiCommand.StopScreenShare -> {
+                        ElectronScreenShareService.stop(applicationContext)
+                    }
+
+                    else -> Unit
+                }
+
+                // Execute real device / screen / web actions directly in background
+                for (action in actions) {
+                    if (action.tool == "live_call.end" || action.tool == "call.end" || action.tool == "live.end") {
+                        continue
+                    }
+                    try {
+                        AutonomousActionEngine.execute(applicationContext, action, serviceActionCallbacks)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Action failed in live call: ${action.tool}", e)
+                    }
+                }
+
+                if (endedByCommand) {
+                    val bye = displayCaption.ifBlank { "Ji $currentHonorific, Electron Live Call kaat diya hai." }
+                    speaker?.speak(bye) {
+                        endCallAndCleanup()
+                    }
+                } else {
+                    speaker?.speak(finalReply)
+                }
+            } catch (e: TimeoutCancellationException) {
+                Log.w(TAG, "Live call turn timed out", e)
+                _runtimeState.update { it.copy(isThinking = false, liveCaption = "Connection slow — boliye dobara") }
+            } catch (e: CancellationException) {
+                _runtimeState.update { it.copy(isThinking = false) }
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Live call background turn failed", e)
+                _runtimeState.update {
+                    it.copy(
+                        isThinking = false,
+                        liveCaption = e.localizedMessage ?: "Live call error"
+                    )
+                }
+            } finally {
+                ephemeralScreenFrame?.recycle()
+                audioEngine?.setAssistantBusy(
+                    speaking = speaker?.isSpeaking?.value == true,
+                    thinking = false
+                )
+                if (_isRunning.value) {
+                    updateNotificationIfRunning()
+                }
+            }
+        }
+    }
+
+    private fun parseLiveAudioReply(raw: String): Pair<String, String> {
+        val headerRegex = Regex("^\\[HEARD:\\s*([^\\]]+)\\]\\s*", RegexOption.IGNORE_CASE)
+        val match = headerRegex.find(raw.trim())
+        return if (match != null) {
+            val heard = match.groupValues[1].trim()
+            val body = raw.trim().removeRange(match.range).trim()
+            heard to body
+        } else {
+            "" to raw.trim()
+        }
+    }
+
+    private fun stripLiveHeaders(partial: String): String {
+        val trimmed = partial.trim()
+        if (trimmed.startsWith("[HEARD:", ignoreCase = true)) {
+            val closeIdx = trimmed.indexOf(']')
+            return if (closeIdx >= 0) trimmed.substring(closeIdx + 1).trim() else ""
+        }
+        return trimmed
+    }
+
+    private fun stripActionBlocksForCaption(text: String): String {
+        return text
+            .replace(Regex("```action[\\s\\S]*?```", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(220)
+    }
+
+    private fun acquireWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) return
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            wakeLock = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "ElectronAI::LiveCallWakeLock"
+            ).apply {
+                setReferenceCounted(false)
+                acquire(4L * 60L * 60L * 1000L) // Safe 4-hour renewable cap
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) {
+        }
+        wakeLock = null
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Keep the live call running continuously even if the user swipes the app away from Recents!
+        if (_isRunning.value) {
+            Log.i(TAG, "Task removed while Electron Live Call is active — keeping call alive")
+            updateNotificationIfRunning()
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
+    private fun endCallAndCleanup() {
+        activeTurnJob?.cancel()
+        activeTurnJob = null
+        watchdogJob?.cancel()
+        watchdogJob = null
+        stateCollectorsJob?.cancel()
+        stateCollectorsJob = null
+
+        audioEngine?.stop()
+        speaker?.stop()
+        releaseWakeLock()
+
         _isRunning.value = false
+        _isMuted.value = false
+        _isSpeakerOn.value = true
+        _callStartTimeMs.value = 0L
+        _runtimeState.value = LiveCallRuntimeState()
+
+        if (ElectronScreenShareService.isSharing.value) {
+            ElectronScreenShareService.stop(applicationContext)
+        }
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {
+        }
+        stopSelf()
+    }
+
+    private fun updateNotificationIfRunning() {
+        if (!_isRunning.value) return
+        try {
+            val nm = getSystemService(NotificationManager::class.java) ?: return
+            nm.notify(NOTIFICATION_ID, buildCallStyleNotification())
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun onDestroy() {
+        activeTurnJob?.cancel()
+        watchdogJob?.cancel()
+        stateCollectorsJob?.cancel()
+        audioEngine?.stop()
+        speaker?.release()
+        releaseWakeLock()
+        serviceScope.cancel()
+        _isRunning.value = false
+        _isMuted.value = false
+        _callStartTimeMs.value = 0L
+        _runtimeState.value = LiveCallRuntimeState()
         super.onDestroy()
     }
 
@@ -72,17 +632,19 @@ class ElectronBackgroundService : Service() {
             val nm = getSystemService(NotificationManager::class.java) ?: return
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Electron AI Background Active",
-                NotificationManager.IMPORTANCE_LOW
+                "Electron Live Call",
+                NotificationManager.IMPORTANCE_DEFAULT
             ).apply {
-                description = "Keeps Electron AI listening hands-free in the background"
+                description = "Persistent all-time background voice & screen call with Electron AI"
+                setSound(null, null)
+                enableVibration(false)
                 setShowBadge(false)
             }
             nm.createNotificationChannel(channel)
         }
     }
 
-    private fun buildNotification(): Notification {
+    private fun buildCallStyleNotification(): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -93,35 +655,115 @@ class ElectronBackgroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val stopIntent = Intent(this, ElectronBackgroundService::class.java).apply {
+        val hangUpIntent = Intent(this, ElectronBackgroundService::class.java).apply {
             action = ACTION_STOP_BG
         }
-        val stopPending = PendingIntent.getService(
+        val hangUpPending = PendingIntent.getService(
             this,
             1,
-            stopIntent,
+            hangUpIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val muteIntent = Intent(this, ElectronBackgroundService::class.java).apply {
+            action = ACTION_TOGGLE_MUTE
+        }
+        val mutePending = PendingIntent.getService(
+            this,
+            2,
+            muteIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val speakerIntent = Intent(this, ElectronBackgroundService::class.java).apply {
+            action = ACTION_TOGGLE_SPEAKER
+        }
+        val speakerPending = PendingIntent.getService(
+            this,
+            3,
+            speakerIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val state = _runtimeState.value
+        val muted = _isMuted.value
+        val spkOn = _isSpeakerOn.value
+        val sharingScreen = ElectronScreenShareService.isSharing.value
+        val subtitle = when {
+            muted && sharingScreen -> "Mic muted • Viewing your live screen"
+            muted -> "Mic muted • Tap Unmute to talk"
+            state.isThinking -> "Thinking…"
+            state.isSpeaking -> "Speaking • Interrupt anytime"
+            state.audioPhase == LiveCallAudioPhase.HEARING_USER -> "Hearing you…"
+            sharingScreen -> "All-Time Call • Viewing your live screen"
+            else -> "All-Time Call active • Speak anytime until Hang Up"
+        }
+
+        val startMs = _callStartTimeMs.value.takeIf { it > 0L } ?: System.currentTimeMillis()
+        val callerPerson = Person.Builder()
+            .setName("Electron Live Call")
+            .setImportant(true)
+            .build()
+
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("Electron AI Active")
-            .setContentText("Listening silently in background — stays active until you say stop")
+            .setContentTitle("Electron Live Call")
+            .setContentText(subtitle)
             .setOngoing(true)
             .setSilent(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setUsesChronometer(true)
+            .setWhen(startMs)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(openPending)
-            .addAction(0, "Stop", stopPending)
-            .build()
+            .addAction(0, if (muted) "Unmute" else "Mute", mutePending)
+            .addAction(0, if (spkOn) "Earpiece" else "Speaker", speakerPending)
+
+        return try {
+            builder
+                .setStyle(
+                    NotificationCompat.CallStyle.forOngoingCall(
+                        callerPerson,
+                        hangUpPending
+                    )
+                )
+                .build()
+        } catch (_: Exception) {
+            builder
+                .addAction(0, "End Call", hangUpPending)
+                .build()
+        }
     }
 
     companion object {
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
-        fun start(context: Context): Boolean {
+        private val _isMuted = MutableStateFlow(false)
+        val isMuted: StateFlow<Boolean> = _isMuted.asStateFlow()
+
+        private val _isSpeakerOn = MutableStateFlow(true)
+        val isSpeakerOn: StateFlow<Boolean> = _isSpeakerOn.asStateFlow()
+
+        private val _callStartTimeMs = MutableStateFlow(0L)
+        val callStartTimeMs: StateFlow<Long> = _callStartTimeMs.asStateFlow()
+
+        private val _runtimeState = MutableStateFlow(LiveCallRuntimeState())
+        val runtimeState: StateFlow<LiveCallRuntimeState> = _runtimeState.asStateFlow()
+
+        fun start(
+            context: Context,
+            sessionId: Long? = null,
+            honorific: String? = null,
+            greeting: String? = null
+        ): Boolean {
             return try {
-                val intent = Intent(context, ElectronBackgroundService::class.java)
+                val intent = Intent(context, ElectronBackgroundService::class.java).apply {
+                    if (sessionId != null && sessionId > 0L) putExtra(EXTRA_SESSION_ID, sessionId)
+                    if (!honorific.isNullOrBlank()) putExtra(EXTRA_HONORIFIC, honorific)
+                    if (!greeting.isNullOrBlank()) putExtra(EXTRA_GREETING, greeting)
+                }
                 ContextCompat.startForegroundService(context, intent)
                 true
             } catch (_: Exception) {
@@ -129,12 +771,85 @@ class ElectronBackgroundService : Service() {
             }
         }
 
-        fun stop(context: Context) {
+        fun syncSessionContext(context: Context, sessionId: Long?, honorific: String?) {
+            if (!_isRunning.value) return
             try {
-                context.stopService(Intent(context, ElectronBackgroundService::class.java))
+                val intent = Intent(context, ElectronBackgroundService::class.java).apply {
+                    action = ACTION_REFRESH_CALL
+                    if (sessionId != null && sessionId > 0L) putExtra(EXTRA_SESSION_ID, sessionId)
+                    if (!honorific.isNullOrBlank()) putExtra(EXTRA_HONORIFIC, honorific)
+                }
+                context.startService(intent)
             } catch (_: Exception) {
             }
+        }
+
+        fun setMuted(context: Context, muted: Boolean) {
+            if (!_isRunning.value) return
+            try {
+                val intent = Intent(context, ElectronBackgroundService::class.java).apply {
+                    action = ACTION_TOGGLE_MUTE
+                }
+                if (_isMuted.value != muted) {
+                    context.startService(intent)
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        fun toggleMute(context: Context) {
+            if (!_isRunning.value) return
+            try {
+                val intent = Intent(context, ElectronBackgroundService::class.java).apply {
+                    action = ACTION_TOGGLE_MUTE
+                }
+                context.startService(intent)
+            } catch (_: Exception) {
+            }
+        }
+
+        fun toggleSpeaker(context: Context) {
+            if (!_isRunning.value) return
+            try {
+                val intent = Intent(context, ElectronBackgroundService::class.java).apply {
+                    action = ACTION_TOGGLE_SPEAKER
+                }
+                context.startService(intent)
+            } catch (_: Exception) {
+            }
+        }
+
+        fun refreshNotification(context: Context) {
+            if (!_isRunning.value) return
+            try {
+                val intent = Intent(context, ElectronBackgroundService::class.java).apply {
+                    action = ACTION_REFRESH_CALL
+                }
+                context.startService(intent)
+            } catch (_: Exception) {
+            }
+        }
+
+        fun stop(context: Context) {
+            try {
+                val intent = Intent(context, ElectronBackgroundService::class.java).apply {
+                    action = ACTION_STOP_BG
+                }
+                context.startService(intent)
+            } catch (_: Exception) {
+                try {
+                    context.stopService(Intent(context, ElectronBackgroundService::class.java))
+                } catch (_: Exception) {
+                }
+            }
+            if (ElectronScreenShareService.isSharing.value) {
+                ElectronScreenShareService.stop(context.applicationContext)
+            }
             _isRunning.value = false
+            _isMuted.value = false
+            _isSpeakerOn.value = true
+            _callStartTimeMs.value = 0L
+            _runtimeState.value = LiveCallRuntimeState()
         }
     }
 }

@@ -54,6 +54,8 @@ interface JarvisHostCallbacks {
     fun onRequestAccessibilitySetup()
     fun onRequestStartScreenShare()
     fun onRequestStopScreenShare()
+    fun onRequestStartLiveCall()
+    fun onRequestEndLiveCall()
 }
 
 /**
@@ -104,7 +106,8 @@ object AutonomousActionEngine {
             "speech.listen", "speech.speak", "app.close",
             "screen.capture", "screen.read", "screen.click", "screen.tap",
             "screen.swipe", "screen.scroll", "screen.navigate",
-            "screen.share_stop",
+            "screen.share_stop", "live_call.start", "call.start", "live.start",
+            "live_call.end", "call.end", "live.end",
             "keyboard.type", "keyboard.press", "keyboard.shortcut" -> false
             else -> true
         }
@@ -185,6 +188,24 @@ object AutonomousActionEngine {
             "screen.share_start", "screen.share" -> executeStartScreenShare(action, callbacks)
             "screen.share_stop" -> executeStopScreenShare(action, callbacks)
             "screen.capture" -> executeScreenCapture(action, callbacks)
+            "live_call.start", "call.start", "live.start" -> {
+                callbacks?.onRequestStartLiveCall()
+                ToolExecutionResult(
+                    tool = action.tool,
+                    label = action.label,
+                    status = ToolExecutionStatus.COMPLETED,
+                    detail = "All-time background Electron Live Call started."
+                )
+            }
+            "live_call.end", "call.end", "live.end" -> {
+                callbacks?.onRequestEndLiveCall()
+                ToolExecutionResult(
+                    tool = action.tool,
+                    label = action.label,
+                    status = ToolExecutionStatus.COMPLETED,
+                    detail = "Electron Live Call ended."
+                )
+            }
             "keyboard.type" -> executeKeyboardType(action, callbacks)
             "keyboard.press", "keyboard.shortcut" -> ToolExecutionResult(
                 tool = action.tool,
@@ -1070,6 +1091,8 @@ object AutonomousActionEngine {
         "screen.share_start", "screen.share" -> "Start Screen Share"
         "screen.share_stop" -> "Stop Screen Share"
         "screen.capture" -> "Capture Live Screen"
+        "live_call.start", "call.start", "live.start" -> "Start Live Call"
+        "live_call.end", "call.end", "live.end" -> "End Live Call"
         "keyboard.type" -> "Type Text"
         else -> "Execute Action"
     }

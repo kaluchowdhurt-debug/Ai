@@ -18,6 +18,7 @@ import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Alarm
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.CastConnected
@@ -294,6 +295,8 @@ private fun iconForTool(tool: String): ImageVector = when (tool) {
     "screen.share_start", "screen.share" -> Icons.Rounded.CastConnected
     "screen.share_stop" -> Icons.Rounded.Cast
     "screen.capture" -> Icons.Rounded.Screenshot
+    "live_call.start", "call.start", "live.start" -> Icons.Rounded.Call
+    "live_call.end", "call.end", "live.end" -> Icons.Rounded.CallEnd
     "keyboard.type" -> Icons.Rounded.Keyboard
     else -> Icons.Rounded.Bolt
 }
@@ -331,6 +334,8 @@ private fun summarizeActionParams(action: AgentToolAction): String {
         "screen.share_start", "screen.share" -> "Start Live Screen Share"
         "screen.share_stop" -> "Stop Live Screen Share"
         "screen.capture" -> "Capture live shared screen"
+        "live_call.start", "call.start", "live.start" -> "Start All-Time Live Call"
+        "live_call.end", "call.end", "live.end" -> "End Electron Live Call"
         else -> p.values.firstOrNull().orEmpty()
     }
 }

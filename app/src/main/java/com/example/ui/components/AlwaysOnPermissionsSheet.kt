@@ -133,12 +133,12 @@ fun AlwaysOnPermissionsSheet(
                         Spacer(Modifier.width(12.dp))
                         Column {
                             Text(
-                                text = "Background Voice Active",
+                                text = "Electron Live Call (Background)",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Bina baar-baar beep kiye chupchap chalu rehta hai — 'band karo' bolne tak active",
+                                text = "Gemini Live jaisa ongoing call — bina beep all-time active, sirf End Call dabane par band",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

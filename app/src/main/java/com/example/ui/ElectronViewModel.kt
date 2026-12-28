@@ -86,6 +86,8 @@ sealed interface WorkspaceEvent {
     data object RequestAccessibilitySetup : WorkspaceEvent
     data object StartScreenShare : WorkspaceEvent
     data object StopScreenShare : WorkspaceEvent
+    data object StartLiveCall : WorkspaceEvent
+    data object EndLiveCall : WorkspaceEvent
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -167,6 +169,9 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
     private val _isExecutingActions = MutableStateFlow(false)
     val isExecutingActions: StateFlow<Boolean> = _isExecutingActions.asStateFlow()
 
+    private val _liveCallCaption = MutableStateFlow("")
+    val liveCallCaption: StateFlow<String> = _liveCallCaption.asStateFlow()
+
     private var activeChatJob: Job? = null
     private var activeActionJob: Job? = null
 
@@ -197,6 +202,14 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
 
         override fun onRequestStopScreenShare() {
             _events.tryEmit(WorkspaceEvent.StopScreenShare)
+        }
+
+        override fun onRequestStartLiveCall() {
+            _events.tryEmit(WorkspaceEvent.StartLiveCall)
+        }
+
+        override fun onRequestEndLiveCall() {
+            _events.tryEmit(WorkspaceEvent.EndLiveCall)
         }
     }
 
@@ -350,6 +363,12 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
         _activeWorkflow.value = null
     }
 
+    fun syncExternalSessionId(sessionId: Long?) {
+        if (sessionId != null && sessionId > 0L && _activeSessionId.value != sessionId) {
+            _activeSessionId.value = sessionId
+        }
+    }
+
     fun deleteSession(sessionId: Long) {
         viewModelScope.launch {
             workspaceRepository.deleteSession(sessionId)
@@ -420,6 +439,189 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
         _activeSection.value = WorkspaceSection.CHAT
         appendVoiceTranscript(spoken)
         sendCurrentMessage(autoSpeak = true, ephemeralLiveFrame = liveFrame)
+    }
+
+    /**
+     * Handles a continuous beep-free Live Call audio turn captured directly from LiveCallAudioEngine.
+     * Automatically attaches the live shared screen frame when Screen Share is active,
+     * filters out ambient noise ([NO_SPEECH]), extracts [HEARD: ...] into chat history,
+     * executes any JARVIS-X PRO actions (including screen share & end call), and speaks aloud.
+     */
+    fun submitLiveCallAudioTurn(
+        wavBytes: ByteArray,
+        ephemeralCameraFrame: Bitmap? = null
+    ) {
+        if (wavBytes.size < 1024) {
+            ephemeralCameraFrame?.recycle()
+            return
+        }
+        if (_streamState.value is AgentStreamState.Thinking || _streamState.value is AgentStreamState.Streaming) {
+            cancelActiveResponse()
+        }
+        if (_streamState.value is AgentStreamState.Error) {
+            _streamState.value = AgentStreamState.Idle
+        }
+
+        activeChatJob?.cancel()
+        activeChatJob = viewModelScope.launch {
+            _streamState.value = AgentStreamState.Thinking
+            _liveCallCaption.value = "Listening & thinking…"
+            var ephemeralScreenFrame: Bitmap? = null
+            try {
+                if (!ensureFirebaseInitialized()) {
+                    _streamState.value = AgentStreamState.Error(
+                        message = "Firebase config (app/google-services.json) is missing in this APK build.",
+                        retryPrompt = null,
+                        isMissingFirebaseConfig = true
+                    )
+                    _liveCallCaption.value = "Firebase config missing"
+                    return@launch
+                }
+
+                if (ephemeralCameraFrame == null && ElectronScreenShareService.isSharing.value) {
+                    ephemeralScreenFrame = ElectronScreenShareService.captureCurrentScreenBitmap()
+                }
+                val liveBitmap = ephemeralCameraFrame ?: ephemeralScreenFrame
+
+                val existingSessionId = _activeSessionId.value
+                val priorMessages = if (existingSessionId != null) {
+                    workspaceRepository.getMessagesOnce(existingSessionId)
+                } else {
+                    emptyList()
+                }
+                val historyTurns = priorMessages.map { ChatTurnInput(role = it.role, text = it.content) }
+                val storedMemories = workspaceRepository.getRecentMemoriesOnce().map { it.fact }
+
+                val rawReply = aiRepository.streamLiveAudioTurn(
+                    history = historyTurns,
+                    audioWavBytes = wavBytes,
+                    memoryFacts = storedMemories,
+                    honorific = _currentHonorific.value,
+                    liveBitmap = liveBitmap,
+                    isLiveScreenFrame = ephemeralScreenFrame != null,
+                    isLiveCameraFrame = ephemeralCameraFrame != null,
+                    onDelta = { partial ->
+                        val preview = stripLiveHeadersForDisplay(partial)
+                        if (preview.isNotBlank() && !partial.trim().startsWith("[NO_SPEECH", ignoreCase = true)) {
+                            _streamState.value = AgentStreamState.Streaming(preview)
+                            _liveCallCaption.value = preview.take(180)
+                        }
+                    }
+                ).trim()
+
+                if (rawReply.isBlank() || rawReply.startsWith("[NO_SPEECH", ignoreCase = true)) {
+                    _streamState.value = AgentStreamState.Idle
+                    _liveCallCaption.value = ""
+                    return@launch
+                }
+
+                val (heardTranscript, cleanReply) = parseLiveAudioReply(rawReply)
+                val finalReply = cleanReply.ifBlank { rawReply }
+
+                // Check if the spoken transcript itself was a direct call-control command
+                val directCmd = if (heardTranscript.isNotBlank()) {
+                    com.example.device.VoiceCommandParser.parse(heardTranscript, isDockCurrentlyVisible = false)
+                } else {
+                    null
+                }
+
+                val sessionId = existingSessionId ?: workspaceRepository.createSession(
+                    title = deriveSessionTitle(
+                        prompt = heardTranscript.ifBlank { "Live Call" },
+                        hasImage = liveBitmap != null,
+                        workflowTitle = "Electron Live"
+                    ),
+                    workflowTag = "Electron Live"
+                ).also { newId ->
+                    _activeSessionId.value = newId
+                }
+
+                workspaceRepository.addMessage(
+                    sessionId = sessionId,
+                    role = "user",
+                    content = heardTranscript.ifBlank { "Live voice message" }
+                )
+
+                val savedMsgId = workspaceRepository.addMessage(
+                    sessionId = sessionId,
+                    role = "agent",
+                    content = finalReply
+                )
+                _streamState.value = AgentStreamState.Idle
+                _liveCallCaption.value = stripActionBlocksForCaption(finalReply)
+
+                // Execute any JARVIS-X PRO actions emitted by Gemini OR matched directly from heard transcript
+                val actions = AutonomousActionEngine.extractActionsFromReply(finalReply).toMutableList()
+                when (directCmd) {
+                    com.example.device.VoiceUiCommand.DisableBackgroundMode -> {
+                        if (actions.none { it.tool == "live_call.end" || it.tool == "call.end" }) {
+                            _events.tryEmit(WorkspaceEvent.EndLiveCall)
+                        }
+                    }
+                    com.example.device.VoiceUiCommand.StartScreenShare -> {
+                        if (actions.none { it.tool == "screen.share_start" || it.tool == "screen.share" }) {
+                            _events.tryEmit(WorkspaceEvent.StartScreenShare)
+                        }
+                    }
+                    com.example.device.VoiceUiCommand.StopScreenShare -> {
+                        if (actions.none { it.tool == "screen.share_stop" }) {
+                            _events.tryEmit(WorkspaceEvent.StopScreenShare)
+                        }
+                    }
+                    else -> Unit
+                }
+
+                if (actions.isNotEmpty()) {
+                    executeAndRecordActions(savedMsgId, actions)
+                }
+
+                // Speak reply smoothly unless the call was just ended silently
+                _events.tryEmit(WorkspaceEvent.SpeakAgentReply(savedMsgId, finalReply))
+            } catch (e: TimeoutCancellationException) {
+                Log.e(TAG, "Live call turn timed out", e)
+                _streamState.value = AgentStreamState.Idle
+                _liveCallCaption.value = "Connection slow — boliye dobara"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Live call audio turn failed", e)
+                _streamState.value = AgentStreamState.Idle
+                _liveCallCaption.value = e.localizedMessage ?: "Live call error"
+            } finally {
+                ephemeralCameraFrame?.recycle()
+                ephemeralScreenFrame?.recycle()
+                activeChatJob = null
+            }
+        }
+    }
+
+    private fun parseLiveAudioReply(raw: String): Pair<String, String> {
+        val headerRegex = Regex("^\\[HEARD:\\s*([^\\]]+)\\]\\s*", RegexOption.IGNORE_CASE)
+        val match = headerRegex.find(raw.trim())
+        return if (match != null) {
+            val heard = match.groupValues[1].trim()
+            val body = raw.trim().removeRange(match.range).trim()
+            heard to body
+        } else {
+            "" to raw.trim()
+        }
+    }
+
+    private fun stripLiveHeadersForDisplay(partial: String): String {
+        val trimmed = partial.trim()
+        if (trimmed.startsWith("[HEARD:", ignoreCase = true)) {
+            val closeIdx = trimmed.indexOf(']')
+            return if (closeIdx >= 0) trimmed.substring(closeIdx + 1).trim() else ""
+        }
+        return trimmed
+    }
+
+    private fun stripActionBlocksForCaption(text: String): String {
+        return text
+            .replace(Regex("```action[\\s\\S]*?```", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(220)
     }
 
     fun attachImage(uri: Uri?) {
