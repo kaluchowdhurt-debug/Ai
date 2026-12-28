@@ -13,6 +13,7 @@ import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -126,10 +127,12 @@ class LiveCallAudioEngine(
 
     @SuppressLint("MissingPermission")
     private fun createBestAudioRecord(sampleRate: Int, minBuf: Int): AudioRecord? {
+        // VOICE_RECOGNITION gives clean, high-gain pickup in background across Realme/ColorOS/Xiaomi/Samsung
+        // without requiring MODE_IN_COMMUNICATION audio-mode hijacking.
         val sources = listOf(
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            MediaRecorder.AudioSource.MIC
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION
         )
         for (source in sources) {
             try {
@@ -141,12 +144,15 @@ class LiveCallAudioEngine(
                     maxOf(minBuf * 3, sampleRate)
                 )
                 if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                    Log.i("LiveCallAudioEngine", "AudioRecord initialized with source=$source")
                     return rec
                 }
                 rec.release()
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.w("LiveCallAudioEngine", "AudioSource $source failed: ${e.message}")
             }
         }
+        Log.e("LiveCallAudioEngine", "All AudioSources failed to initialize")
         return null
     }
 
@@ -207,10 +213,26 @@ class LiveCallAudioEngine(
 
         try {
             record.startRecording()
+            var consecutiveReadErrors = 0
 
             while (running.get()) {
                 val readCount = record.read(frameBuffer, 0, frameSamples)
-                if (readCount <= 0) continue
+                if (readCount <= 0) {
+                    if (readCount < 0) {
+                        consecutiveReadErrors++
+                        if (consecutiveReadErrors >= 25) {
+                            Log.e("LiveCallAudioEngine", "Repeated AudioRecord read errors ($readCount), stopping for watchdog restart")
+                            break
+                        }
+                        try {
+                            Thread.sleep(15L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                    }
+                    continue
+                }
+                consecutiveReadErrors = 0
 
                 if (muted) {
                     if (isRecordingUtterance) {
@@ -244,12 +266,13 @@ class LiveCallAudioEngine(
                 }
                 val rms = sqrt(sumSq / readCount)
                 val zcr = zeroCrossings.toDouble() / readCount.toDouble()
-                val looksLikeVoiceBand = zcr in 0.015..0.40
+                // Wide speech-band ZCR so soft voices and sibilants ("scroll", "stop", "settings") are never dropped
+                val looksLikeVoiceBand = zcr in 0.008..0.55
 
                 val pcmBytes = shortsToLittleEndianBytes(frameBuffer, readCount)
 
                 // Smooth amplitude for 3D Live Call orb animation
-                val normalizedLevel = ((rms - 140.0) / 2600.0).toFloat().coerceIn(0f, 1f)
+                val normalizedLevel = ((rms - 90.0) / 1800.0).toFloat().coerceIn(0f, 1f)
                 val now = System.currentTimeMillis()
                 if (now - lastUiPushMs >= 75L) {
                     lastUiPushMs = now
@@ -276,11 +299,11 @@ class LiveCallAudioEngine(
                     preRollQueue.addLast(pcmBytes)
 
                     val startThreshold = when {
-                        speakingNow -> maxOf(1550.0, noiseFloor * 4.2)
-                        mediaPlaying -> maxOf(950.0, noiseFloor * 3.2)
-                        else -> maxOf(500.0, noiseFloor * 2.55)
+                        speakingNow -> maxOf(1150.0, noiseFloor * 3.8)
+                        mediaPlaying -> maxOf(650.0, noiseFloor * 2.6)
+                        else -> maxOf(260.0, noiseFloor * 1.95)
                     }
-                    val requiredFrames = if (speakingNow) 8 else 5 // 160ms for barge-in, 100ms for normal speech
+                    val requiredFrames = if (speakingNow) 6 else 3 // 120ms barge-in, 60ms instant pickup
 
                     if (rms > startThreshold && looksLikeVoiceBand) {
                         speechStartStreak++
@@ -305,7 +328,7 @@ class LiveCallAudioEngine(
                         speechStartStreak = 0
                         // Adapt room noise floor gently when idle & assistant isn't speaking
                         if (!speakingNow && !mediaPlaying) {
-                            noiseFloor = (noiseFloor * 0.96 + rms * 0.04).coerceIn(150.0, 920.0)
+                            noiseFloor = (noiseFloor * 0.96 + rms * 0.04).coerceIn(100.0, 680.0)
                         }
                     }
                 } else {
@@ -313,7 +336,7 @@ class LiveCallAudioEngine(
                     utteranceStream.write(pcmBytes)
                     totalRecordedFrames++
 
-                    val keepThreshold = maxOf(360.0, noiseFloor * 1.75)
+                    val keepThreshold = maxOf(210.0, noiseFloor * 1.5)
                     if (rms > keepThreshold && looksLikeVoiceBand) {
                         activeSpeechFrames++
                         trailingSilenceFrames = 0
@@ -321,23 +344,31 @@ class LiveCallAudioEngine(
                         trailingSilenceFrames++
                     }
 
-                    // Endpoint after ~880ms (44 frames) of natural silence, or cap at 18 seconds (900 frames)
-                    val reachedPause = trailingSilenceFrames >= 44
-                    val reachedMaxTurn = totalRecordedFrames >= 900
+                    // Fast endpoint after ~480ms (24 frames) of silence, or cap at 14 seconds (700 frames)
+                    val reachedPause = trailingSilenceFrames >= 24
+                    val reachedMaxTurn = totalRecordedFrames >= 700
 
                     if (reachedPause || reachedMaxTurn) {
                         isRecordingUtterance = false
-                        val rawPcm = utteranceStream.toByteArray()
+                        val fullPcm = utteranceStream.toByteArray()
                         utteranceStream.reset()
                         val validSpeechFrames = activeSpeechFrames
+                        val silenceToTrim = (trailingSilenceFrames - 5).coerceAtLeast(0)
                         activeSpeechFrames = 0
                         trailingSilenceFrames = 0
                         totalRecordedFrames = 0
                         updateUiState(LiveCallAudioPhase.LISTENING, 0f)
 
-                        // Require at least ~220ms (11 frames) of actual voice-band energy so clicks/bumps are ignored
-                        if (validSpeechFrames >= 11 && rawPcm.size >= sampleRate / 2) {
+                        // Trim trailing silence so upload & AI latency stay ultra-fast
+                        val bytesPerFrame = frameSamples * 2
+                        val trimBytes = (silenceToTrim * bytesPerFrame).coerceAtMost((fullPcm.size - bytesPerFrame * 6).coerceAtLeast(0))
+                        val trimmedSize = (fullPcm.size - trimBytes).coerceAtLeast(0)
+
+                        // Require at least ~120ms (6 frames) so short 1-word commands ("scroll", "back", "stop") ALWAYS trigger
+                        if (validSpeechFrames >= 6 && trimmedSize >= 4800) {
+                            val rawPcm = if (trimmedSize < fullPcm.size) fullPcm.copyOf(trimmedSize) else fullPcm
                             val wavBytes = wrapPcmAsWav(rawPcm, sampleRate = sampleRate, channels = 1, bitsPerSample = 16)
+                            Log.i("LiveCallAudioEngine", "Utterance captured: frames=$validSpeechFrames bytes=${wavBytes.size}")
                             mainHandler.post {
                                 if (running.get()) {
                                     onUtteranceWavCaptured(wavBytes)

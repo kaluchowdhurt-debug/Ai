@@ -2,6 +2,8 @@ package com.example.device
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -10,8 +12,10 @@ import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -188,39 +192,108 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
          */
         suspend fun scroll(
             direction: String,
-            repeatCount: Int = 1
+            repeatCount: Int = 1,
+            amount: String = "normal"
         ): Pair<Boolean, String> = withContext(Dispatchers.Main) {
             val service = instance
                 ?: return@withContext false to "Enable 'Electron AI Touch & Scroll' in Android Accessibility Settings first."
             val dir = direction.trim().lowercase()
-            val count = repeatCount.coerceIn(1, 5)
+            val count = repeatCount.coerceIn(1, 8)
+            val isSmall = amount.equals("small", ignoreCase = true)
+            val isLarge = amount.equals("large", ignoreCase = true)
             val dm = service.resources.displayMetrics
             val w = dm.widthPixels.toFloat().coerceAtLeast(100f)
             val h = dm.heightPixels.toFloat().coerceAtLeast(100f)
 
-            val (startX, startY, endX, endY, label) = when {
-                dir.contains("up") || dir.contains("upar") || dir.contains("top") ->
-                    ScrollVector(w * 0.50f, h * 0.28f, w * 0.50f, h * 0.76f, "up")
-                dir.contains("left") || dir.contains("baye") ->
-                    ScrollVector(w * 0.20f, h * 0.50f, w * 0.82f, h * 0.50f, "left")
-                dir.contains("right") || dir.contains("daye") ->
-                    ScrollVector(w * 0.82f, h * 0.50f, w * 0.20f, h * 0.50f, "right")
-                else ->
-                    ScrollVector(w * 0.50f, h * 0.76f, w * 0.50f, h * 0.24f, "down")
+            val label = when {
+                dir.contains("up") || dir.contains("upar") || dir.contains("top") -> "up"
+                dir.contains("left") || dir.contains("baye") -> "left"
+                dir.contains("right") || dir.contains("daye") -> "right"
+                else -> "down"
+            }
+            val isVertical = label == "up" || label == "down"
+            val nodeAction = if (label == "up" || label == "left") {
+                AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            } else {
+                AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
             }
 
             var completed = 0
             for (step in 0 until count) {
-                val ok = service.dispatchSwipeGesture(startX, startY, endX, endY, durationMs = 360L)
-                if (ok) completed++
-                if (step < count - 1) delay(240L)
+                val bestContainer = service.findBestScrollableNode(
+                    isVertical = isVertical,
+                    actionId = nodeAction,
+                    screenW = w.toInt(),
+                    screenH = h.toInt()
+                )
+                val containerRect = bestContainer?.let { node ->
+                    Rect().also { node.getBoundsInScreen(it) }
+                }
+
+                // Prefer direct native container scroll for normal/large moves on RecyclerView/LazyColumn/WebView
+                // (never blocked by clickable banners/videos/bottom bars). Use gentle swipe for "small" nudges.
+                var stepOk = false
+                if (!isSmall && bestContainer != null) {
+                    stepOk = try {
+                        bestContainer.performAction(nodeAction)
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (stepOk) {
+                        Log.i("ElectronTouchA11y", "Native scroll $label ok on ${bestContainer.className}")
+                    }
+                }
+
+                if (!stepOk) {
+                    val vector = service.computeSafeScrollVector(
+                        label = label,
+                        w = w,
+                        h = h,
+                        container = containerRect,
+                        isSmall = isSmall,
+                        isLarge = isLarge
+                    )
+                    val durationMs = when {
+                        isSmall -> 320L
+                        isLarge -> 200L
+                        else -> 240L
+                    }
+                    stepOk = service.dispatchSwipeGesture(
+                        startX = vector.startX,
+                        startY = vector.startY,
+                        endX = vector.endX,
+                        endY = vector.endY,
+                        durationMs = durationMs
+                    )
+                    if (stepOk) {
+                        Log.i("ElectronTouchA11y", "Gesture scroll $label ok (${vector.startY.toInt()}->${vector.endY.toInt()})")
+                    }
+                }
+
+                if (!stepOk && isSmall && bestContainer != null) {
+                    stepOk = try {
+                        bestContainer.performAction(nodeAction)
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+
+                if (stepOk) {
+                    completed++
+                } else if (completed > 0 && count > 1) {
+                    // Already reached top/bottom edge on a multi-scroll ("sabse upar" / "sabse niche")
+                    break
+                }
+                if (step < count - 1) {
+                    delay(if (isLarge) 170L else 220L)
+                }
             }
 
             if (completed > 0) {
                 val suffix = if (completed > 1) " ($completed×)" else ""
                 true to "Scrolled $label$suffix"
             } else {
-                false to "Scroll gesture was cancelled by the system."
+                false to "Could not scroll this screen further."
             }
         }
 
@@ -255,32 +328,138 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
         }
 
         /**
-         * Types text into the currently focused editable field (strictly blocking password/OTP inputs).
+         * Types text into the active input field across ANY visible app window (strictly blocking
+         * password/OTP/PIN fields). If no text box is open yet, attempts to tap a visible Search/Message
+         * bar first, and falls back to clipboard paste if ACTION_SET_TEXT is rejected by the view.
          */
-        suspend fun typeIntoFocusedField(text: String): Pair<Boolean, String> = withContext(Dispatchers.Main) {
+        suspend fun typeIntoFocusedField(
+            text: String,
+            submitAfter: Boolean = false
+        ): Pair<Boolean, String> = withContext(Dispatchers.Main) {
             val service = instance
                 ?: return@withContext false to "Enable 'Electron AI Touch & Scroll' in Android Accessibility Settings first."
             if (text.isBlank()) return@withContext false to "No text provided to type."
 
-            val root = service.rootInActiveWindow
-                ?: return@withContext false to "No active window available to type into."
+            var targetNode = service.findBestEditableNode()
+            if (targetNode == null) {
+                // Smart fallback: tap a visible Search / Message trigger bar and wait for input field to appear
+                val trigger = service.findSearchOrMessageTrigger()
+                if (trigger != null) {
+                    service.clickNodeOrBounds(trigger)
+                    delay(480L)
+                    targetNode = service.findBestEditableNode()
+                }
+            }
 
-            val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                ?: findFirstEditableNode(root)
-                ?: return@withContext false to "No active text field focused on screen. Tap an input box first."
+            val focused = targetNode
+                ?: return@withContext false to "No text field found on screen. Tap an input or search box first."
 
             if (isSensitiveNode(focused)) {
                 return@withContext false to "Blocked for security: cannot auto-type into password/OTP fields."
             }
 
+            // Ensure field has focus
+            try {
+                if (!focused.isFocused) {
+                    focused.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                    focused.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    delay(120L)
+                }
+            } catch (_: Exception) {
+            }
+
             val args = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
             }
-            val ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-            if (ok) {
-                true to "Typed text into focused field (${text.length} chars)"
+            var typedOk = try {
+                focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            } catch (_: Exception) {
+                false
+            }
+
+            if (!typedOk) {
+                // Fallback for WebViews / custom inputs that ignore ACTION_SET_TEXT: select all + clipboard paste
+                typedOk = service.pasteTextIntoNode(focused, text)
+            }
+
+            if (!typedOk) {
+                return@withContext false to "Active field did not accept text input."
+            }
+
+            if (submitAfter) {
+                delay(220L)
+                val refreshed = service.findBestEditableNode() ?: focused
+                val submitted = service.submitActiveInput(refreshed)
+                val suffix = if (submitted) " & submitted" else ""
+                true to "Typed \"${text.take(40)}\"$suffix"
             } else {
-                false to "Active field did not accept text input."
+                true to "Typed \"${text.take(40)}\""
+            }
+        }
+
+        /**
+         * Performs real editable-field keyboard actions: enter/search/send/submit,
+         * backspace/delete, clear, select_all, copy, paste.
+         */
+        suspend fun performKeyAction(rawKey: String): Pair<Boolean, String> = withContext(Dispatchers.Main) {
+            val service = instance
+                ?: return@withContext false to "Enable 'Electron AI Touch & Scroll' in Android Accessibility Settings first."
+            val key = rawKey.trim().lowercase()
+            val focused = service.findBestEditableNode()
+
+            when {
+                key in setOf("enter", "search", "send", "go", "submit", "done") -> {
+                    val ok = if (focused != null) {
+                        service.submitActiveInput(focused)
+                    } else {
+                        service.clickSubmitButtonByLabel()
+                    }
+                    if (ok) true to "Pressed $key" else false to "Could not find Enter/Send/Search action on screen."
+                }
+                key in setOf("clear", "delete_all", "erase") -> {
+                    if (focused == null) return@withContext false to "No text field active to clear."
+                    if (isSensitiveNode(focused)) return@withContext false to "Blocked for security: password/OTP field."
+                    val args = Bundle().apply {
+                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+                    }
+                    val ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                    if (ok) true to "Cleared text field" else false to "Could not clear active text field."
+                }
+                key in setOf("backspace", "delete") -> {
+                    if (focused == null) return@withContext false to "No text field active."
+                    if (isSensitiveNode(focused)) return@withContext false to "Blocked for security: password/OTP field."
+                    val current = focused.text?.toString().orEmpty()
+                    if (current.isEmpty()) return@withContext true to "Field already empty"
+                    val shortened = current.dropLast(1)
+                    val args = Bundle().apply {
+                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, shortened)
+                    }
+                    val ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                    if (ok) true to "Deleted last character" else false to "Could not delete character."
+                }
+                key == "select_all" -> {
+                    if (focused == null) return@withContext false to "No text field active."
+                    val len = focused.text?.length ?: 0
+                    val args = Bundle().apply {
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, len)
+                    }
+                    val ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, args)
+                    if (ok) true to "Selected all text" else false to "Could not select text."
+                }
+                key == "copy" -> {
+                    if (focused == null) return@withContext false to "No text field active."
+                    if (isSensitiveNode(focused)) return@withContext false to "Blocked for security: password/OTP field."
+                    val ok = focused.performAction(AccessibilityNodeInfo.ACTION_COPY)
+                    if (ok) true to "Copied text" else false to "Could not copy text."
+                }
+                key == "paste" -> {
+                    if (focused == null) return@withContext false to "No text field active."
+                    if (isSensitiveNode(focused)) return@withContext false to "Blocked for security: password/OTP field."
+                    val ok = focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                    if (ok) true to "Pasted from clipboard" else false to "Clipboard empty or paste rejected."
+                }
+                else -> false to "Key action '$rawKey' is not supported."
             }
         }
 
@@ -392,17 +571,236 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
     }
 
     private fun collectActiveRoots(): List<AccessibilityNodeInfo> {
-        val list = mutableListOf<AccessibilityNodeInfo>()
-        rootInActiveWindow?.let { list.add(it) }
+        val appRoots = mutableListOf<AccessibilityNodeInfo>()
+        val otherRoots = mutableListOf<AccessibilityNodeInfo>()
         try {
             windows?.forEach { win ->
-                win.root?.let { r ->
-                    if (list.none { it == r }) list.add(r)
+                val r = win.root ?: return@forEach
+                val pkg = r.packageName?.toString().orEmpty()
+                val isApp = win.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                    pkg != "com.android.systemui"
+                val target = if (isApp) appRoots else otherRoots
+                if (target.none { it == r } && appRoots.none { it == r }) {
+                    target.add(r)
                 }
             }
         } catch (_: Exception) {
         }
-        return list
+        rootInActiveWindow?.let { active ->
+            val pkg = active.packageName?.toString().orEmpty()
+            if (pkg != "com.android.systemui" && appRoots.none { it == active }) {
+                appRoots.add(0, active)
+            } else if (appRoots.isEmpty() && otherRoots.none { it == active }) {
+                otherRoots.add(0, active)
+            }
+        }
+        return appRoots + otherRoots
+    }
+
+    private fun findBestScrollableNode(
+        isVertical: Boolean,
+        actionId: Int,
+        screenW: Int,
+        screenH: Int
+    ): AccessibilityNodeInfo? {
+        val candidates = mutableListOf<Pair<AccessibilityNodeInfo, Long>>()
+        for (root in collectActiveRoots()) {
+            collectScrollableNodes(root, isVertical, actionId, screenW, screenH, candidates)
+        }
+        // Sort by largest visible area first so we always scroll the main feed/page, never a tiny banner
+        return candidates.maxByOrNull { it.second }?.first
+    }
+
+    private fun collectScrollableNodes(
+        node: AccessibilityNodeInfo?,
+        isVertical: Boolean,
+        actionId: Int,
+        screenW: Int,
+        screenH: Int,
+        out: MutableList<Pair<AccessibilityNodeInfo, Long>>
+    ) {
+        if (node == null || !node.isVisibleToUser) return
+        val hasAction = node.actionList.any { it.id == actionId }
+        if (node.isScrollable || hasAction) {
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            val w = rect.width()
+            val h = rect.height()
+            val fitsAxis = if (isVertical) {
+                h >= (screenH * 0.20f) && h >= (w * 0.50f) && w >= (screenW * 0.25f)
+            } else {
+                w >= (screenW * 0.25f) && h >= 48
+            }
+            if (fitsAxis && hasAction) {
+                val area = w.toLong() * h.toLong()
+                out.add(node to area)
+            }
+        }
+        for (i in 0 until node.childCount) {
+            collectScrollableNodes(node.getChild(i), isVertical, actionId, screenW, screenH, out)
+        }
+    }
+
+    private fun computeSafeScrollVector(
+        label: String,
+        w: Float,
+        h: Float,
+        container: Rect?,
+        isSmall: Boolean,
+        isLarge: Boolean
+    ): ScrollVector {
+        val left = (container?.left?.toFloat()?.coerceIn(w * 0.05f, w * 0.35f) ?: (w * 0.14f))
+        val right = (container?.right?.toFloat()?.coerceIn(w * 0.65f, w * 0.95f) ?: (w * 0.86f))
+        val top = (container?.top?.toFloat()?.coerceIn(h * 0.12f, h * 0.35f) ?: (h * 0.18f))
+        val bottom = (container?.bottom?.toFloat()?.coerceIn(h * 0.60f, h * 0.86f) ?: (h * 0.78f))
+        val midX = (left + right) * 0.5f
+        val midY = (top + bottom) * 0.5f
+        val spanY = (bottom - top).coerceAtLeast(h * 0.30f)
+        val spanX = (right - left).coerceAtLeast(w * 0.45f)
+
+        val frac = when {
+            isSmall -> 0.52f
+            isLarge -> 0.92f
+            else -> 0.82f
+        }
+        val halfY = (spanY * frac) * 0.5f
+        val halfX = (spanX * frac) * 0.5f
+
+        return when (label) {
+            "up" -> ScrollVector(midX, midY - halfY, midX, midY + halfY, "up")
+            "left" -> ScrollVector(midX - halfX, midY, midX + halfX, midY, "left")
+            "right" -> ScrollVector(midX + halfX, midY, midX - halfX, midY, "right")
+            else -> ScrollVector(midX, midY + halfY, midX, midY - halfY, "down")
+        }
+    }
+
+    private fun findBestEditableNode(): AccessibilityNodeInfo? {
+        val roots = collectActiveRoots()
+        // Priority 1: currently input-focused editable field
+        for (root in roots) {
+            val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            if (focused != null && focused.isVisibleToUser && focused.isEditable && !isSensitiveNode(focused)) {
+                return focused
+            }
+        }
+        // Priority 2: largest visible non-sensitive editable field (prefer search-labeled if present)
+        val editable = mutableListOf<AccessibilityNodeInfo>()
+        for (root in roots) {
+            collectEditableNodes(root, editable)
+        }
+        return editable.firstOrNull { node ->
+            val hint = buildString {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    append(node.hintText?.toString().orEmpty()).append(' ')
+                }
+                append(node.contentDescription?.toString().orEmpty())
+            }.lowercase()
+            hint.contains("search") || hint.contains("message") || hint.contains("type")
+        } ?: editable.maxByOrNull { node ->
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            r.width().toLong() * r.height().toLong()
+        }
+    }
+
+    private fun collectEditableNodes(
+        node: AccessibilityNodeInfo?,
+        out: MutableList<AccessibilityNodeInfo>
+    ) {
+        if (node == null || !node.isVisibleToUser) return
+        if (node.isEditable && !isSensitiveNode(node)) {
+            out.add(node)
+        }
+        for (i in 0 until node.childCount) {
+            collectEditableNodes(node.getChild(i), out)
+        }
+    }
+
+    private fun findSearchOrMessageTrigger(): AccessibilityNodeInfo? {
+        val keywords = listOf(
+            "search youtube", "search google", "search or type", "search apps",
+            "search settings", "type a message", "write a message", "add a comment",
+            "search", "message", "ask anything"
+        )
+        for (root in collectActiveRoots()) {
+            for (kw in keywords) {
+                val match = findBestMatchingNode(root, kw)
+                if (match != null && !isSensitiveNode(match)) {
+                    return match
+                }
+            }
+        }
+        return null
+    }
+
+    private suspend fun clickNodeOrBounds(node: AccessibilityNodeInfo): Boolean {
+        var clickable: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (clickable != null && depth < 5) {
+            if (clickable.isClickable && clickable.isEnabled) {
+                if (clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    return true
+                }
+                break
+            }
+            clickable = clickable.parent
+            depth++
+        }
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
+        return if (!bounds.isEmpty && bounds.centerX() > 0 && bounds.centerY() > 0) {
+            dispatchTapGesture(bounds.centerX().toFloat(), bounds.centerY().toFloat())
+        } else {
+            false
+        }
+    }
+
+    private fun pasteTextIntoNode(node: AccessibilityNodeInfo, text: String): Boolean {
+        return try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+            val previous = cm.primaryClip
+            cm.setPrimaryClip(ClipData.newPlainText("Electron Input", text))
+            val len = node.text?.length ?: 0
+            if (len > 0) {
+                val sel = Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, len)
+                }
+                node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel)
+            }
+            val pasted = node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            // Restore previous clipboard only if paste didn't need a delayed read
+            if (pasted && previous != null) {
+                // Keep new text briefly to avoid race with slow apps
+            }
+            pasted
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private suspend fun submitActiveInput(node: AccessibilityNodeInfo): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val ok = node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                if (ok) return true
+            } catch (_: Exception) {
+            }
+        }
+        return clickSubmitButtonByLabel()
+    }
+
+    private suspend fun clickSubmitButtonByLabel(): Boolean {
+        val labels = listOf("send", "search", "submit", "go", "post", "enter", "done")
+        for (root in collectActiveRoots()) {
+            for (lbl in labels) {
+                val match = findBestMatchingNode(root, lbl)
+                if (match != null && !match.isEditable && !isSensitiveNode(match)) {
+                    if (clickNodeOrBounds(match)) return true
+                }
+            }
+        }
+        return false
     }
 
     private suspend fun dispatchTapGesture(x: Float, y: Float): Boolean {

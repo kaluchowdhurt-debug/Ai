@@ -207,12 +207,8 @@ object AutonomousActionEngine {
                 )
             }
             "keyboard.type" -> executeKeyboardType(action, callbacks)
-            "keyboard.press", "keyboard.shortcut" -> ToolExecutionResult(
-                tool = action.tool,
-                label = action.label,
-                status = ToolExecutionStatus.TOOL_NOT_AVAILABLE,
-                detail = "Tool '${action.tool}' is not available on standard Android."
-            )
+            "keyboard.press" -> executeKeyboardPress(action, callbacks)
+            "keyboard.shortcut" -> executeKeyboardShortcut(action, callbacks)
 
             else -> ToolExecutionResult(
                 tool = action.tool,
@@ -277,8 +273,13 @@ object AutonomousActionEngine {
             return accessibilityRequiredResult(action, callbacks)
         }
         val direction = (action.params["direction"] ?: "down").trim()
+        val amount = (action.params["amount"] ?: "normal").trim().lowercase()
         val count = (action.params["count"] ?: action.params["times"] ?: "1").toIntOrNull() ?: 1
-        val (ok, detail) = ElectronTouchAccessibilityService.scroll(direction = direction, repeatCount = count)
+        val (ok, detail) = ElectronTouchAccessibilityService.scroll(
+            direction = direction,
+            repeatCount = count,
+            amount = amount
+        )
         return ToolExecutionResult(
             tool = action.tool,
             label = action.label,
@@ -345,14 +346,71 @@ object AutonomousActionEngine {
         if (!ElectronTouchAccessibilityService.isConnected.value) {
             return accessibilityRequiredResult(action, callbacks)
         }
-        val text = (action.params["text"] ?: action.params["content"] ?: "").trim()
-        val (ok, detail) = ElectronTouchAccessibilityService.typeIntoFocusedField(text)
+        val text = (action.params["text"] ?: action.params["content"] ?: action.params["query"] ?: "").trim()
+        val submitAfter = action.params["submit"]?.equals("true", ignoreCase = true) == true ||
+            action.params["enter"]?.equals("true", ignoreCase = true) == true
+        val (ok, detail) = ElectronTouchAccessibilityService.typeIntoFocusedField(
+            text = text,
+            submitAfter = submitAfter
+        )
         return ToolExecutionResult(
             tool = action.tool,
             label = action.label,
             status = if (ok) ToolExecutionStatus.COMPLETED else ToolExecutionStatus.FAILED,
             detail = detail
         )
+    }
+
+    private suspend fun executeKeyboardPress(
+        action: AgentToolAction,
+        callbacks: JarvisHostCallbacks?
+    ): ToolExecutionResult {
+        if (!ElectronTouchAccessibilityService.isConnected.value) {
+            return accessibilityRequiredResult(action, callbacks)
+        }
+        val key = (action.params["key"] ?: action.params["action"] ?: action.params["target"] ?: "enter").trim()
+        val (ok, detail) = ElectronTouchAccessibilityService.performKeyAction(key)
+        return ToolExecutionResult(
+            tool = action.tool,
+            label = action.label,
+            status = if (ok) ToolExecutionStatus.COMPLETED else ToolExecutionStatus.FAILED,
+            detail = detail
+        )
+    }
+
+    private suspend fun executeKeyboardShortcut(
+        action: AgentToolAction,
+        callbacks: JarvisHostCallbacks?
+    ): ToolExecutionResult {
+        val rawKeys = (action.params["keys"] ?: action.params["key"] ?: "").trim().lowercase()
+        val mapped = when {
+            rawKeys.contains("a") && rawKeys.contains("ctrl") -> "select_all"
+            rawKeys.contains("c") && rawKeys.contains("ctrl") -> "copy"
+            rawKeys.contains("v") && rawKeys.contains("ctrl") -> "paste"
+            rawKeys.contains("backspace") || rawKeys.contains("delete") -> "backspace"
+            rawKeys.contains("enter") -> "enter"
+            else -> null
+        }
+        return if (mapped != null) {
+            if (!ElectronTouchAccessibilityService.isConnected.value) {
+                accessibilityRequiredResult(action, callbacks)
+            } else {
+                val (ok, detail) = ElectronTouchAccessibilityService.performKeyAction(mapped)
+                ToolExecutionResult(
+                    tool = action.tool,
+                    label = action.label,
+                    status = if (ok) ToolExecutionStatus.COMPLETED else ToolExecutionStatus.FAILED,
+                    detail = detail
+                )
+            }
+        } else {
+            ToolExecutionResult(
+                tool = action.tool,
+                label = action.label,
+                status = ToolExecutionStatus.TOOL_NOT_AVAILABLE,
+                detail = "Shortcut '$rawKeys' is not available on standard Android."
+            )
+        }
     }
 
     private fun executeStartScreenShare(
@@ -509,7 +567,7 @@ object AutonomousActionEngine {
 
         val packageCandidates = when {
             appName.contains("whatsapp") -> listOf("com.whatsapp", "com.whatsapp.w4b")
-            appName.contains("youtube") -> listOf("com.google.android.youtube")
+            appName.contains("youtube") || appName == "yt" -> listOf("com.google.android.youtube")
             appName.contains("instagram") || appName == "insta" -> listOf("com.instagram.android")
             appName.contains("chrome") -> listOf("com.android.chrome")
             appName.contains("gmail") -> listOf("com.google.android.gm")
@@ -519,19 +577,57 @@ object AutonomousActionEngine {
             appName.contains("spotify") -> listOf("com.spotify.music")
             appName.contains("play store") || appName == "playstore" -> listOf("com.android.vending")
             appName.contains("snapchat") -> listOf("com.snapchat.android")
+            appName.contains("twitter") || appName == "x" -> listOf("com.twitter.android")
+            appName.contains("linkedin") -> listOf("com.linkedin.android")
+            appName.contains("netflix") -> listOf("com.netflix.mediaclient")
+            appName.contains("hotstar") -> listOf("in.startv.hotstar")
+            appName.contains("jiocinema") || appName.contains("jio cinema") -> listOf("com.jio.media.ondemand")
+            appName.contains("jiotv") || appName.contains("jio tv") -> listOf("com.jio.jioplay.tv")
+            appName.contains("flipkart") -> listOf("com.flipkart.android")
+            appName.contains("amazon") -> listOf("in.amazon.mShop.android.shopping")
+            appName.contains("meesho") -> listOf("com.meesho.supply")
+            appName.contains("gpay") || appName.contains("google pay") -> listOf("com.google.android.apps.nbu.paisa.user")
+            appName.contains("phonepe") || appName.contains("phone pe") -> listOf("com.phonepe.app")
+            appName.contains("paytm") -> listOf("net.one97.paytm")
+            appName.contains("chatgpt") -> listOf("com.openai.chatgpt")
+            appName.contains("calculator") || appName.contains("calc") -> listOf(
+                "com.google.android.calculator",
+                "com.coloros.calculator",
+                "com.sec.android.app.popupcalculator",
+                "com.miui.calculator"
+            )
+            appName.contains("calendar") -> listOf("com.google.android.calendar")
+            appName.contains("clock") || appName.contains("alarm") -> listOf(
+                "com.google.android.deskclock",
+                "com.coloros.alarmclock"
+            )
+            appName.contains("message") || appName.contains("sms") -> listOf("com.google.android.apps.messaging")
+            appName.contains("phone") || appName.contains("dialer") -> listOf("com.google.android.dialer")
+            appName.contains("gallery") || appName.contains("photo") -> listOf(
+                "com.google.android.apps.photos",
+                "com.coloros.gallery3d"
+            )
+            appName.contains("setting") -> listOf("com.android.settings")
+            appName.contains("camera") -> listOf("com.oplus.camera")
+            appName.contains("note") || appName.contains("keep") -> listOf("com.google.android.keep")
+            appName.contains("drive") || appName.contains("doc") -> listOf("com.google.android.apps.docs")
+            appName.contains("meet") -> listOf("com.google.android.apps.tachyon")
+            appName.contains("zoom") -> listOf("us.zoom.videomeetings")
+            appName.contains("discord") -> listOf("com.discord")
             else -> emptyList()
         }
 
+        val pm = context.packageManager
         for (pkg in packageCandidates) {
-            val launchIntent = context.packageManager.getLaunchIntentForPackage(pkg)
+            val launchIntent = pm.getLaunchIntentForPackage(pkg)
             if (launchIntent != null) {
-                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
                 return launchVerified(
                     context,
                     launchIntent,
                     action,
                     ToolExecutionStatus.COMPLETED,
-                    "Launched ${action.params["app"] ?: action.params["name"] ?: appName}"
+                    "Opened ${action.params["app"] ?: action.params["name"] ?: appName}"
                 )
             }
         }
@@ -555,6 +651,8 @@ object AutonomousActionEngine {
                 Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_MUSIC)
             appName.contains("contact") ->
                 Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_CONTACTS)
+            appName.contains("map") ->
+                Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_MAPS)
             appName.contains("phone") || appName.contains("dial") || appName.contains("call") ->
                 Intent(Intent.ACTION_DIAL)
             appName.contains("clock") || appName.contains("alarm") ->
@@ -564,7 +662,49 @@ object AutonomousActionEngine {
 
         if (categoryIntent != null) {
             categoryIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            return launchVerified(context, categoryIntent, action, ToolExecutionStatus.COMPLETED, "Opened $appName")
+            val result = launchVerified(context, categoryIntent, action, ToolExecutionStatus.COMPLETED, "Opened $appName")
+            if (result.success) return result
+        }
+
+        // Dynamic scan across ALL launchable installed apps/APKs (Play-policy-compliant MAIN+LAUNCHER query)
+        val matchedInstalled = findInstalledLaunchableApp(context, appName)
+        if (matchedInstalled != null) {
+            val (pkgName, displayLabel) = matchedInstalled
+            val launchIntent = pm.getLaunchIntentForPackage(pkgName)
+            if (launchIntent != null) {
+                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                val result = launchVerified(
+                    context,
+                    launchIntent,
+                    action,
+                    ToolExecutionStatus.COMPLETED,
+                    "Opened $displayLabel"
+                )
+                if (result.success) return result
+            }
+        }
+
+        // Fast browser fallback for major services if the native app isn't installed or visible
+        val webFallbackUrl = when {
+            appName.contains("youtube") || appName == "yt" -> "https://www.youtube.com"
+            appName.contains("instagram") || appName == "insta" -> "https://www.instagram.com"
+            appName.contains("facebook") || appName == "fb" -> "https://www.facebook.com"
+            appName.contains("twitter") || appName == "x" -> "https://x.com"
+            appName.contains("map") -> "https://maps.google.com"
+            appName.contains("gmail") -> "https://mail.google.com"
+            appName.contains("flipkart") -> "https://www.flipkart.com"
+            appName.contains("amazon") -> "https://www.amazon.in"
+            appName.contains("meesho") -> "https://www.meesho.com"
+            appName.contains("chatgpt") -> "https://chatgpt.com"
+            appName.contains("netflix") -> "https://www.netflix.com"
+            appName.contains("spotify") -> "https://open.spotify.com"
+            appName.contains("linkedin") -> "https://www.linkedin.com"
+            else -> null
+        }
+        if (webFallbackUrl != null) {
+            val webIntent = Intent(Intent.ACTION_VIEW, Uri.parse(webFallbackUrl))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            return launchVerified(context, webIntent, action, ToolExecutionStatus.COMPLETED, "Opened $appName in browser")
         }
 
         return ToolExecutionResult(
@@ -573,6 +713,96 @@ object AutonomousActionEngine {
             status = ToolExecutionStatus.FAILED,
             detail = "App '$appName' is not installed or accessible on this device."
         )
+    }
+
+    /**
+     * Dynamically matches any installed launchable app/APK by visible label or package segment
+     * using fuzzy normalization and token scoring so users can open any installed APK by voice.
+     */
+    private fun findInstalledLaunchableApp(
+        context: Context,
+        rawQuery: String
+    ): Pair<String, String>? {
+        val pm = context.packageManager
+        val cleanedQuery = rawQuery
+            .lowercase()
+            .replace(Regex("\\b(app|apk|application|mera|the|open|launch|kholo)\\b"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .ifBlank { rawQuery.lowercase().trim() }
+        val compactQuery = cleanedQuery.replace(Regex("[^\\p{L}\\p{N}]"), "")
+        if (compactQuery.length < 2) return null
+
+        val queryTokens = cleanedQuery.split(' ').filter { it.length >= 2 }
+        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val activities = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(launcherIntent, android.content.pm.PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(launcherIntent, 0)
+            }
+        } catch (_: Exception) {
+            return null
+        }
+
+        var bestPkg: String? = null
+        var bestLabel: String? = null
+        var bestScore = 0
+
+        for (info in activities) {
+            val pkg = info.activityInfo?.packageName ?: continue
+            if (pkg == context.packageName) continue
+            val label = try {
+                info.loadLabel(pm)?.toString()?.trim().orEmpty()
+            } catch (_: Exception) {
+                ""
+            }
+            val lowerLabel = label.lowercase()
+            val compactLabel = lowerLabel.replace(Regex("[^\\p{L}\\p{N}]"), "")
+            val pkgLower = pkg.lowercase()
+            val pkgSegments = pkgLower.split('.')
+
+            var score = 0
+            when {
+                lowerLabel == cleanedQuery || (compactLabel.isNotEmpty() && compactLabel == compactQuery) ->
+                    score = 100
+                lowerLabel.startsWith(cleanedQuery) || (compactLabel.isNotEmpty() && compactLabel.startsWith(compactQuery)) ->
+                    score = 88
+                compactQuery.length >= 3 && compactLabel.contains(compactQuery) ->
+                    score = 78
+                compactQuery.length >= 4 && compactQuery.contains(compactLabel) && compactLabel.length >= 4 ->
+                    score = 72
+                pkgSegments.any { it == compactQuery } ->
+                    score = 80
+                compactQuery.length >= 4 && pkgSegments.any { it.contains(compactQuery) } ->
+                    score = 64
+                queryTokens.isNotEmpty() -> {
+                    val labelWords = lowerLabel.split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }
+                    val hits = queryTokens.count { qt ->
+                        labelWords.any { lw -> lw == qt || lw.startsWith(qt) || (qt.length >= 4 && lw.contains(qt)) } ||
+                            pkgSegments.any { ps -> ps == qt || (qt.length >= 4 && ps.contains(qt)) }
+                    }
+                    if (hits == queryTokens.size) {
+                        score = 75
+                    } else if (hits > 0 && hits * 2 >= queryTokens.size) {
+                        score = 45 + hits * 8
+                    }
+                }
+            }
+
+            if (score > bestScore || (score == bestScore && score > 0 && label.length < (bestLabel?.length ?: Int.MAX_VALUE))) {
+                bestScore = score
+                bestPkg = pkg
+                bestLabel = label.ifBlank { pkg }
+            }
+        }
+
+        return if (bestPkg != null && bestScore >= 50) {
+            bestPkg to (bestLabel ?: bestPkg)
+        } else {
+            null
+        }
     }
 
     private fun executeOpenCamera(context: Context, action: AgentToolAction): ToolExecutionResult {

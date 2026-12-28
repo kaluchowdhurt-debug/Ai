@@ -30,13 +30,17 @@ object WebAgentHelper {
     }
 
     fun shouldRunLiveWebSearch(prompt: String): Boolean {
-        val lower = prompt.lowercase()
+        val lower = prompt.lowercase().trim()
+        // Never stall short app-open / call / settings / screen commands with web searches
+        val commandWords = listOf("open ", "kholo", "khol ", "live call", "call kaat", "screen share", "scroll ", "swipe ", "volume ")
+        if (lower.length < 48 && commandWords.any { lower.contains(it) }) return false
+
         val liveKeywords = listOf(
-            "search", "google", "internet", "online", "live", "today", "aaj", "abhi", "latest",
-            "current", "news", "khabar", "weather", "mausam", "price", "rate", "score", "match",
-            "stock", "bitcoin", "gold rate", "petrol", "who won", "who is the current",
-            "आज", "ताजा", "खबर", "मौसम", "सर्च", "इंटरनेट",
-            "আজকের", "খবর", "আবহাওয়া", "সার্চ"
+            "search google", "google search", "latest news", "today news", "aaj ki khabar",
+            "news", "khabar", "weather", "mausam", "gold rate", "petrol price", "bitcoin price",
+            "stock price", "cricket score", "live score", "match score", "who won", "who is the current",
+            "ताजा खबर", "मौसम", "सर्च करो",
+            "আজকের খবর", "আবহাওয়া"
         )
         return liveKeywords.any { lower.contains(it) }
     }
@@ -50,8 +54,8 @@ object WebAgentHelper {
         var connection: HttpURLConnection? = null
         try {
             val conn = (URL(normalizedUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 7000
-                readTimeout = 8000
+                connectTimeout = 2500
+                readTimeout = 3000
                 instanceFollowRedirects = true
                 requestMethod = "GET"
                 setRequestProperty("User-Agent", "ElectronAI-Android/1.0 (Authorized Web Reader)")

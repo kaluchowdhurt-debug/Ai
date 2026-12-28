@@ -75,12 +75,13 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
+import com.example.device.AgentToolAction
+import com.example.device.AutonomousActionEngine
 import com.example.device.CameraCaptureHelper
 import com.example.device.ElectronBackgroundService
 import com.example.device.ElectronLiveWallpaperService
 import com.example.device.ElectronScreenShareService
 import com.example.device.ElectronTouchAccessibilityService
-import com.example.device.FrontCameraSnapshotHelper
 import com.example.device.VoiceCommandParser
 import com.example.device.VoiceController
 import com.example.device.VoiceUiCommand
@@ -170,14 +171,6 @@ fun ElectronStudioApp(
             ) == PackageManager.PERMISSION_GRANTED
         )
     }
-    var hasCameraPermission by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.CAMERA
-            ) == PackageManager.PERMISSION_GRANTED
-        )
-    }
     var hasNotificationPermission by remember {
         mutableStateOf(
             Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
@@ -241,7 +234,7 @@ fun ElectronStudioApp(
         firebaseConfigPickerLauncher.launch(arrayOf("application/json", "*/*"))
     }
 
-    // Camera TakePicture launcher + runtime permission
+    // Manual system Camera app capture (ZERO Camera permission held by Electron)
     var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
     val cameraCaptureLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
@@ -253,34 +246,17 @@ fun ElectronStudioApp(
             )
         }
     }
-    val cameraPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
-            val uri = CameraCaptureHelper.createTempImageUri(context)
-            pendingCameraUri = uri
-            skipNextReturnGreeting = true
-            cameraCaptureLauncher.launch(uri)
-        } else {
-            scope.launch {
-                snackbarHostState.showSnackbar(context.getString(R.string.permission_camera_denied))
-            }
-        }
-    }
 
-    val launchCamera = {
-        val hasPerm = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.CAMERA
-        ) == PackageManager.PERMISSION_GRANTED
-        if (hasPerm) {
+    val launchCamera: () -> Unit = {
+        try {
             val uri = CameraCaptureHelper.createTempImageUri(context)
             pendingCameraUri = uri
             skipNextReturnGreeting = true
             cameraCaptureLauncher.launch(uri)
-        } else {
-            skipNextReturnGreeting = true
-            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        } catch (_: Exception) {
+            scope.launch {
+                snackbarHostState.showSnackbar("Camera app open nahi ho saka.")
+            }
         }
     }
 
@@ -293,12 +269,6 @@ fun ElectronStudioApp(
                 snackbarHostState.showSnackbar(context.getString(R.string.permission_audio_denied))
             }
         }
-    }
-
-    val singleCameraPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        hasCameraPermission = granted
     }
 
     var pendingBgVoiceConfirm by remember { mutableStateOf(false) }
@@ -588,7 +558,11 @@ fun ElectronStudioApp(
                                     "$latestHonorific, screen scroll ke liye Electron AI Touch and Scroll Accessibility ON kijiye."
                                 )
                             } else {
-                                val (ok, detail) = ElectronTouchAccessibilityService.scroll(command.direction)
+                                val (ok, detail) = ElectronTouchAccessibilityService.scroll(
+                                    direction = command.direction,
+                                    repeatCount = command.count,
+                                    amount = command.amount
+                                )
                                 if (!ok) snackbarHostState.showSnackbar(detail)
                             }
                         }
@@ -640,10 +614,114 @@ fun ElectronStudioApp(
                         }
                     }
 
-                    is VoiceUiCommand.LiveLookAndAnswer -> {
+                    is VoiceUiCommand.KeyboardType -> {
                         scope.launch {
-                            val liveFrame = FrontCameraSnapshotHelper.captureSingleFrame(context, lifecycleOwner)
-                            viewModel.submitLiveVisualVoiceQuery(command.prompt, liveFrame)
+                            if (!ElectronTouchAccessibilityService.isConnected.value) {
+                                showAccessibilityDisclosure = true
+                                voiceControllerRef?.speakQuickConfirmation(
+                                    "$latestHonorific, typing ke liye Electron AI Touch and Scroll Accessibility ON kijiye."
+                                )
+                            } else {
+                                val (ok, detail) = ElectronTouchAccessibilityService.typeIntoFocusedField(
+                                    text = command.text,
+                                    submitAfter = command.submit
+                                )
+                                if (!ok) snackbarHostState.showSnackbar(detail)
+                            }
+                        }
+                    }
+
+                    is VoiceUiCommand.KeyboardPress -> {
+                        scope.launch {
+                            if (!ElectronTouchAccessibilityService.isConnected.value) {
+                                showAccessibilityDisclosure = true
+                                voiceControllerRef?.speakQuickConfirmation(
+                                    "$latestHonorific, keyboard control ke liye Electron AI Touch and Scroll Accessibility ON kijiye."
+                                )
+                            } else {
+                                val (ok, detail) = ElectronTouchAccessibilityService.performKeyAction(command.key)
+                                if (!ok) snackbarHostState.showSnackbar(detail)
+                            }
+                        }
+                    }
+
+                    is VoiceUiCommand.WebSearch -> {
+                        scope.launch {
+                            skipNextReturnGreeting = true
+                            val result = AutonomousActionEngine.execute(
+                                context,
+                                AgentToolAction(
+                                    tool = "browser.search",
+                                    label = command.label,
+                                    params = mapOf("query" to command.query, "engine" to command.engine)
+                                )
+                            )
+                            if (result.success) {
+                                voiceControllerRef?.speakQuickConfirmation(
+                                    "Ji $latestHonorific, ${command.query} search kar diya hai."
+                                )
+                            } else {
+                                snackbarHostState.showSnackbar(result.detail)
+                            }
+                        }
+                    }
+
+                    is VoiceUiCommand.OpenApp -> {
+                        scope.launch {
+                            skipNextReturnGreeting = true
+                            val result = AutonomousActionEngine.execute(
+                                context,
+                                AgentToolAction(
+                                    tool = "app.open",
+                                    label = command.label,
+                                    params = mapOf("name" to command.appName)
+                                )
+                            )
+                            if (result.success) {
+                                voiceControllerRef?.speakQuickConfirmation(
+                                    "Ji $latestHonorific, ${command.appName} open kar diya hai."
+                                )
+                            } else {
+                                snackbarHostState.showSnackbar(result.detail)
+                                voiceControllerRef?.speakQuickConfirmation(
+                                    "$latestHonorific, ${command.appName} open nahi ho saka."
+                                )
+                            }
+                        }
+                    }
+
+                    is VoiceUiCommand.OpenSettings -> {
+                        scope.launch {
+                            skipNextReturnGreeting = true
+                            val result = AutonomousActionEngine.execute(
+                                context,
+                                AgentToolAction(
+                                    tool = "settings.open",
+                                    label = command.label,
+                                    params = mapOf("name" to command.section)
+                                )
+                            )
+                            if (result.success) {
+                                voiceControllerRef?.speakQuickConfirmation(
+                                    "Ji $latestHonorific, ${command.label} open kar diya hai."
+                                )
+                            } else {
+                                snackbarHostState.showSnackbar(result.detail)
+                            }
+                        }
+                    }
+
+                    is VoiceUiCommand.AdjustVolume -> {
+                        scope.launch {
+                            val result = AutonomousActionEngine.execute(
+                                context,
+                                AgentToolAction(
+                                    tool = "volume.adjust",
+                                    label = command.label,
+                                    params = mapOf("level" to command.level)
+                                )
+                            )
+                            snackbarHostState.showSnackbar(result.detail)
                         }
                     }
 
@@ -697,40 +775,15 @@ fun ElectronStudioApp(
         }
     }
 
-    val triggerEntryGreetingWithCamera: (Boolean) -> Unit = { force ->
-        scope.launch {
-            viewModel.markPreparingGreeting()
-            val frame = FrontCameraSnapshotHelper.captureSingleFrame(context, lifecycleOwner)
-            viewModel.requestDynamicEntryGreeting(frontCameraFrame = frame, force = force)
-        }
-    }
-
-    var askedStartupPermissions by remember { mutableStateOf(false) }
-    val startupPermissionsLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { _ ->
-        hasAudioPermission = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-        triggerEntryGreetingWithCamera(true)
-    }
-
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> {
                     isAppInForeground = true
-                    val hasAudio = ContextCompat.checkSelfPermission(
+                    hasAudioPermission = ContextCompat.checkSelfPermission(
                         context,
                         Manifest.permission.RECORD_AUDIO
                     ) == PackageManager.PERMISSION_GRANTED
-                    hasAudioPermission = hasAudio
-                    val hasCamera = ContextCompat.checkSelfPermission(
-                        context,
-                        Manifest.permission.CAMERA
-                    ) == PackageManager.PERMISSION_GRANTED
-                    hasCameraPermission = hasCamera
                     hasNotificationPermission = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
                         ContextCompat.checkSelfPermission(
                             context,
@@ -738,17 +791,11 @@ fun ElectronStudioApp(
                         ) == PackageManager.PERMISSION_GRANTED
                     hasAccessibilityEnabled = ElectronTouchAccessibilityService.isEnabled(context)
 
+                    // No auto-permission popups and NO hidden front-camera capture on app open!
                     if (skipNextReturnGreeting || ElectronBackgroundService.isRunning.value) {
                         skipNextReturnGreeting = false
-                    } else if (!askedStartupPermissions && (!hasAudio || !hasCamera)) {
-                        askedStartupPermissions = true
-                        val missing = buildList {
-                            if (!hasAudio) add(Manifest.permission.RECORD_AUDIO)
-                            if (!hasCamera) add(Manifest.permission.CAMERA)
-                        }.toTypedArray()
-                        startupPermissionsLauncher.launch(missing)
                     } else {
-                        triggerEntryGreetingWithCamera(false)
+                        viewModel.requestDynamicEntryGreeting(frontCameraFrame = null, force = false)
                     }
                 }
 
@@ -1044,7 +1091,6 @@ fun ElectronStudioApp(
         if (showPermissionsHub) {
             AlwaysOnPermissionsSheet(
                 hasMicPermission = hasAudioPermission,
-                hasCameraPermission = hasCameraPermission,
                 hasNotificationPermission = hasNotificationPermission,
                 hasAccessibilityTouchEnabled = isAccessibilityServiceConnected || hasAccessibilityEnabled,
                 isBackgroundActive = isBackgroundActive,
@@ -1052,10 +1098,6 @@ fun ElectronStudioApp(
                 onRequestMic = {
                     skipNextReturnGreeting = true
                     singleMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                },
-                onRequestCamera = {
-                    skipNextReturnGreeting = true
-                    singleCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                 },
                 onRequestNotifications = {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -1128,19 +1170,6 @@ fun ElectronStudioApp(
                 liveCaption = liveCallCaption,
                 onToggleScreenShare = {
                     if (isScreenShareActive) stopScreenShare(false) else startScreenShare(false)
-                },
-                onLookWithCamera = {
-                    scope.launch {
-                        val frame = FrontCameraSnapshotHelper.captureSingleFrame(context, lifecycleOwner)
-                        if (frame != null) {
-                            viewModel.submitLiveVisualVoiceQuery(
-                                "Dekh kar batao mere samne kya hai aur main kya kar raha hoon?",
-                                frame
-                            )
-                        } else {
-                            snackbarHostState.showSnackbar("Camera snapshot nahi mil saka.")
-                        }
-                    }
                 },
                 onToggleSpeaker = { ElectronBackgroundService.toggleSpeaker(context) },
                 onToggleMute = { ElectronBackgroundService.toggleMute(context) },

@@ -42,7 +42,7 @@ data class VoiceUiState(
     val speakingMessageId: Long? = null,
     val isSpeakingGreeting: Boolean = false,
     val autoSpeakEnabled: Boolean = true,
-    val handsFreeEnabled: Boolean = true,
+    val handsFreeEnabled: Boolean = false,
     val statusNotice: String? = null
 )
 

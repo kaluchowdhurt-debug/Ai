@@ -292,8 +292,8 @@ class ElectronLiveCallSpeaker(context: Context) {
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
             )
-            engine.setPitch(1.06f)
-            engine.setSpeechRate(0.92f)
+            engine.setPitch(1.04f)
+            engine.setSpeechRate(1.04f)
         } catch (_: Exception) {
         }
     }

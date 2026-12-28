@@ -14,11 +14,20 @@ sealed interface VoiceUiCommand {
     data object StopSpeakingOnly : VoiceUiCommand
     data object SetLiveWallpaper : VoiceUiCommand
     data object OpenPermissionsHub : VoiceUiCommand
-    data class ScreenScroll(val direction: String) : VoiceUiCommand
+    data class ScreenScroll(
+        val direction: String,
+        val count: Int = 1,
+        val amount: String = "normal"
+    ) : VoiceUiCommand
     data class ScreenSwipe(val direction: String) : VoiceUiCommand
     data class ScreenTap(val targetText: String?) : VoiceUiCommand
     data class ScreenNavigate(val action: String) : VoiceUiCommand
-    data class LiveLookAndAnswer(val prompt: String) : VoiceUiCommand
+    data class KeyboardType(val text: String, val submit: Boolean = false) : VoiceUiCommand
+    data class KeyboardPress(val key: String, val label: String) : VoiceUiCommand
+    data class WebSearch(val query: String, val engine: String, val label: String) : VoiceUiCommand
+    data class OpenApp(val appName: String, val label: String) : VoiceUiCommand
+    data class OpenSettings(val section: String, val label: String) : VoiceUiCommand
+    data class AdjustVolume(val level: String, val label: String) : VoiceUiCommand
 }
 
 /**
@@ -87,7 +96,24 @@ object VoiceCommandParser {
             return VoiceUiCommand.OpenPhotoUpload
         }
 
-        // 7. Text / Typing / Keyboard chat mode
+        // 6b. Instant Screen Scroll / Swipe / Navigation / Tap / Keyboard / Search / App / Settings / Volume
+        // Checked BEFORE matchesTextComposer so "screen par hello type karo" or "likho hello" types directly!
+        if (!isMultiStepSentence(text, allowOpenKeyword = false)) {
+            parseScreenNavigation(text)?.let { return it }
+            parseScreenScroll(text)?.let { return it }
+            parseScreenSwipe(text)?.let { return it }
+            parseKeyboardPress(text)?.let { return it }
+            parseKeyboardType(rawTranscript, text)?.let { return it }
+            parseWebSearch(rawTranscript, text)?.let { return it }
+            parseScreenTap(text)?.let { return it }
+        }
+        if (!isMultiStepSentence(text, allowOpenKeyword = true)) {
+            parseOpenSettings(text)?.let { return it }
+            parseAdjustVolume(text)?.let { return it }
+            parseOpenApp(text)?.let { return it }
+        }
+
+        // 7. Text / Typing / Keyboard chat mode (Electron's own composer — only when NOT typing into an app)
         if (matchesTextComposer(text)) {
             return VoiceUiCommand.OpenTextComposer
         }
@@ -97,25 +123,22 @@ object VoiceCommandParser {
             return VoiceUiCommand.OpenWorkflows
         }
 
-        // 8b. Instant Hands-Free Screen Touch / Scroll / Swipe / Navigation (single-step only; multi-step goes to AI)
-        if (!isMultiStepSentence(text)) {
-            parseScreenNavigation(text)?.let { return it }
-            parseScreenScroll(text)?.let { return it }
-            parseScreenSwipe(text)?.let { return it }
-            parseScreenTap(text)?.let { return it }
-        }
-
-        // 9. Live visual look-at-me / "main kya kar raha hoon" questions
-        if (matchesLiveLookCommand(text)) {
-            return VoiceUiCommand.LiveLookAndAnswer(rawTranscript.trim())
-        }
-
         return null
     }
 
-    private fun isMultiStepSentence(text: String): Boolean {
-        val connectors = listOf(" aur ", " and ", " then ", " phir ", " fir ", " uske baad ", " open ", " khol")
-        return connectors.any { text.contains(it) }
+    private fun isMultiStepSentence(text: String, allowOpenKeyword: Boolean): Boolean {
+        // Phrases like "thoda aur niche" / "aur scroll karo" are single scroll commands, not multi-step!
+        val isRelativeScroll = listOf(
+            "aur niche", "aur neeche", "aur upar", "aur oopar", "aur scroll", "aur scrol", "aur swipe"
+        ).any { text.contains(it) }
+        val connectors = if (allowOpenKeyword) {
+            listOf(" and ", " then ", " phir ", " fir ", " uske baad ", " uske bad ", " karke ", " kar ke ")
+        } else {
+            listOf(" and ", " then ", " phir ", " fir ", " uske baad ", " open ", " khol")
+        }
+        if (connectors.any { text.contains(it) }) return true
+        if (!isRelativeScroll && text.contains(" aur ")) return true
+        return false
     }
 
     private fun parseScreenNavigation(text: String): VoiceUiCommand? {
@@ -132,12 +155,23 @@ object VoiceCommandParser {
 
     private fun parseScreenScroll(text: String): VoiceUiCommand? {
         val hasScrollWord = listOf(
-            "scroll", "scrol", "iskrol", "स्क्रॉल", "स्क्रोल", "স্ক্রল", "khiskao", "sarkao"
+            "scroll", "scrol", "skrol", "iskrol", "iscrol", "skroll", "scrole",
+            "स्क्रॉल", "स्क्रोल", "स्कॉल", "স্ক্রল", "স্ক্রোল",
+            "khiskao", "sarkao", "roll down", "roll up", "niche kar", "neeche kar", "upar kar", "oopar kar"
         ).any { text.contains(it) }
         val isShortNudge = text in setOf(
-            "niche karo", "neeche karo", "niche jao", "neeche jao", "aur niche", "thoda niche",
-            "upar karo", "oopar karo", "upar jao", "oopar jao", "aur upar", "thoda upar",
-            "नीचे करो", "ऊपर करो", "নিচে যাও", "উপরে যাও"
+            "niche", "neeche", "niche karo", "neeche karo", "niche jao", "neeche jao",
+            "aur niche", "aur neeche", "thoda niche", "thoda neeche", "thoda aur niche", "thoda aur neeche",
+            "zyada niche", "jyada niche", "bahut niche", "sabse niche", "bottom", "niche tak", "last tak",
+            "page niche", "niche le jao", "niche chalo", "skin niche", "screen niche", "isko niche",
+            "upar", "oopar", "upar karo", "oopar karo", "upar jao", "oopar jao",
+            "aur upar", "aur oopar", "thoda upar", "thoda oopar", "thoda aur upar", "thoda aur oopar",
+            "zyada upar", "jyada upar", "bahut upar", "sabse upar", "top", "upar tak", "start par",
+            "page upar", "upar le jao", "upar chalo", "skin upar", "screen upar", "isko upar",
+            "scroll down", "scroll up", "down", "up", "go down", "go up",
+            "नीचे", "नीचे करो", "नीचे जाओ", "थोड़ा नीचे", "और नीचे", "सबसे नीचे",
+            "ऊपर", "ऊपर करो", "ऊपर जाओ", "थोड़ा ऊपर", "और ऊपर", "सबसे ऊपर",
+            "নিচে", "নিচে যাও", "উপরে", "উপরে যাও"
         )
         if (!hasScrollWord && !isShortNudge) return null
 
@@ -147,7 +181,140 @@ object VoiceCommandParser {
             listOf("right", "daye", "दाएं", "ডানে").any { text.contains(it) } -> "right"
             else -> "down"
         }
-        return VoiceUiCommand.ScreenScroll(direction)
+
+        val isTopOrBottom = listOf(
+            "sabse niche", "sabse upar", "top par", "bottom par", "scroll to top", "scroll to bottom",
+            "niche tak", "upar tak", "last tak", "full down", "full up", "सबसे नीचे", "सबसे ऊपर"
+        ).any { text.contains(it) } || text == "top" || text == "bottom"
+
+        val isSmall = listOf("thoda", "thodi", "little", "bit", "halka", "थोड़ा").any { text.contains(it) }
+        val isLarge = isTopOrBottom || listOf(
+            "zyada", "jyada", "bahut", "fast", "tez", "long", "double", "ज्यादा", "बहुत"
+        ).any { text.contains(it) }
+
+        val digitMatch = Regex("(\\d)\\s*(?:bar|baar|time|times|x)").find(text)
+        val count = when {
+            isTopOrBottom -> 7
+            digitMatch != null -> (digitMatch.groupValues[1].toIntOrNull() ?: 1).coerceIn(1, 7)
+            text.contains("do bar") || text.contains("do baar") || text.contains("twice") -> 2
+            text.contains("teen bar") || text.contains("teen baar") -> 3
+            listOf("zyada", "jyada", "bahut", "fast", "tez", "ज्यादा", "बहुत").any { text.contains(it) } -> 3
+            else -> 1
+        }
+        val amount = when {
+            isSmall -> "small"
+            isLarge -> "large"
+            else -> "normal"
+        }
+        return VoiceUiCommand.ScreenScroll(direction = direction, count = count, amount = amount)
+    }
+
+    private fun parseKeyboardPress(text: String): VoiceUiCommand.KeyboardPress? {
+        return when (text) {
+            "enter", "press enter", "enter dabao", "enter karo", "submit", "submit karo", "go", "एंटर", "एंटर दबाओ" ->
+                VoiceUiCommand.KeyboardPress("enter", "Press Enter")
+            "send", "send karo", "send dabao", "bhej do", "message send karo", "सेंड करो" ->
+                VoiceUiCommand.KeyboardPress("send", "Press Send")
+            "search button", "search dabao", "press search", "search click karo" ->
+                VoiceUiCommand.KeyboardPress("search", "Press Search")
+            "clear", "clear text", "clear karo", "sab mita do", "saaf karo", "text clear karo", "मिटा दो" ->
+                VoiceUiCommand.KeyboardPress("clear", "Clear Text")
+            "backspace", "delete last", "ek letter mita do", "delete character" ->
+                VoiceUiCommand.KeyboardPress("backspace", "Backspace")
+            "select all", "sab select karo" ->
+                VoiceUiCommand.KeyboardPress("select_all", "Select All")
+            "paste", "paste karo", "paste kar do" ->
+                VoiceUiCommand.KeyboardPress("paste", "Paste")
+            else -> null
+        }
+    }
+
+    private fun parseKeyboardType(rawTranscript: String, normalized: String): VoiceUiCommand.KeyboardType? {
+        val raw = rawTranscript.trim()
+        // Never hijack commands that are clearly asking to open Electron's text composer UI
+        if (listOf("text box", "textbox", "chat box", "chatbox", "typing mode", "text mode", "keyboard khol", "open keyboard", "baat karn", "baat karni", "se baat", "par baat", "pe baat").any { normalized.contains(it) }) {
+            return null
+        }
+        // Prefix patterns: "type hello world", "likho kaise ho", "is par likho hello", "search bar me likho cricket"
+        val prefixRegex = Regex(
+            "^(?:please\\s+|plz\\s+|zara\\s+|jara\\s+|abhi\\s+|screen\\s+(?:par|pe|per)\\s+|is\\s+(?:par|pe|per)\\s+|yaha\\s+|yahan\\s+|search\\s+bar\\s+(?:me|mein|par|pe)\\s+)?" +
+                "(?:type|write|likho|likh\\s+do|likhdo|type\\s+karo|type\\s+kardo|type\\s+kar\\s+do|लिखो|टाइप\\s+करो|টাইপ\\s+করো|লিখো)\\s+(.+)$",
+            RegexOption.IGNORE_CASE
+        )
+        prefixRegex.find(raw)?.let { m ->
+            var payload = m.groupValues[1].trim().trim('"', '\'', '.', '।')
+            val submit = payload.endsWith(" and enter", ignoreCase = true) ||
+                payload.endsWith(" and search", ignoreCase = true) ||
+                payload.endsWith(" aur enter", ignoreCase = true) ||
+                payload.endsWith(" aur search", ignoreCase = true) ||
+                payload.endsWith(" aur send", ignoreCase = true)
+            if (submit) {
+                payload = payload.replace(Regex("\\s+(?:and|aur)\\s+(?:enter|search|send)$", RegexOption.IGNORE_CASE), "").trim()
+            }
+            val lowerPayload = payload.lowercase()
+            if (payload.isNotBlank() && lowerPayload !in setOf("karo", "kardo", "kar", "mode", "box", "karna", "karni", "hai", "chat")) {
+                return VoiceUiCommand.KeyboardType(payload, submit = submit)
+            }
+        }
+
+        // Suffix patterns: "hello bhai type karo", "kaise ho likh do"
+        val suffixRegex = Regex(
+            "^(.+?)\\s+(?:type\\s+karo|type\\s+kardo|type\\s+kar\\s+do|likh\\s+do|likhdo|likho|टाइप\\s+करो|लिख\\s+दो|লিখো)$",
+            RegexOption.IGNORE_CASE
+        )
+        suffixRegex.find(raw)?.let { m ->
+            val payload = m.groupValues[1]
+                .replace(Regex("^(?:screen|is|yaha|yahan)\\s+(?:par|pe|per)\\s+", RegexOption.IGNORE_CASE), "")
+                .trim()
+                .trim('"', '\'', '.', '।')
+            val lowerPayload = payload.lowercase()
+            if (payload.isNotBlank() &&
+                lowerPayload !in setOf("mujhe", "humko", "message", "text", "tax", "kuch", "kuchh") &&
+                !lowerPayload.startsWith("mujhe ")
+            ) {
+                return VoiceUiCommand.KeyboardType(payload, submit = false)
+            }
+        }
+        return null
+    }
+
+    private fun parseWebSearch(rawTranscript: String, normalized: String): VoiceUiCommand.WebSearch? {
+        val raw = rawTranscript.trim()
+        // Explicit "youtube par <query> search karo" / "google par <query> search karo" / "maps par <query> search karo"
+        val appSearchRegex = Regex(
+            "^(youtube|you\\s+tube|yt|google|chrome|maps|map)\\s+(?:par|pe|per|me|mein|on)\\s+(.+?)\\s+(?:search\\s+karo|search\\s+kar\\s+do|search\\s+kardo|search|dhundo|dhoondho|khojo|play\\s+karo|सर्च\\s+करो)$",
+            RegexOption.IGNORE_CASE
+        )
+        appSearchRegex.find(raw)?.let { m ->
+            val target = m.groupValues[1].lowercase()
+            val query = m.groupValues[2].trim().trim('"', '\'', '.', '।')
+            if (query.isNotBlank()) {
+                val engine = when {
+                    target.contains("youtube") || target.contains("you tube") || target == "yt" -> "youtube"
+                    target.contains("map") -> "maps"
+                    else -> "google"
+                }
+                val label = when (engine) {
+                    "youtube" -> "Search YouTube: $query"
+                    "maps" -> "Search Maps: $query"
+                    else -> "Search Google: $query"
+                }
+                return VoiceUiCommand.WebSearch(query, engine, label)
+            }
+        }
+        // Prefix "search on youtube <query>" / "search youtube for <query>"
+        val prefixSearch = Regex(
+            "^search\\s+(?:on\\s+)?(youtube|google|maps)(?:\\s+for)?\\s+(.+)$",
+            RegexOption.IGNORE_CASE
+        )
+        prefixSearch.find(raw)?.let { m ->
+            val engine = m.groupValues[1].lowercase()
+            val query = m.groupValues[2].trim().trim('"', '\'', '.', '।')
+            if (query.isNotBlank()) {
+                return VoiceUiCommand.WebSearch(query, engine, "Search ${engine.replaceFirstChar { it.uppercase() }}: $query")
+            }
+        }
+        return null
     }
 
     private fun parseScreenSwipe(text: String): VoiceUiCommand? {
@@ -202,7 +369,7 @@ object VoiceCommandParser {
 
     private fun matchesEnableBackground(text: String): Boolean {
         val directLiveCall = listOf(
-            "live call", "gemini live", "electron live", "voice call start", "start live",
+            "live call", "electron live", "voice call start", "start live",
             "live mode on", "live mode chalu", "live shuru", "live chalu", "live on karo",
             "live active", "call mode on", "call start", "call shuru", "call chalu",
             "call on karo", "call active", "call me active", "call mein active",
@@ -416,23 +583,155 @@ object VoiceCommandParser {
         return hasNoun && hasAction
     }
 
-    private fun matchesLiveLookCommand(text: String): Boolean {
-        val lookPhrases = listOf(
-            "mujhe dekho", "mujhe dekh", "meri taraf dekho", "camera se dekho", "camera se bata",
-            "dekh kar bata", "dekh ke bata", "live dekho", "live bata",
-            "main kya kar raha", "main kya kar rahi", "abhi kya kar raha", "abhi kya kar rahi",
-            "main kaisa lag", "main kaisi lag", "main kahan hoon", "main kaha hu", "main kahan hu",
-            "mere samne kya", "mere piche kya", "mere peeche kya", "mere aas paas", "aas paas kya",
-            "mere haath mein", "mere hath mein", "mere hath me", "haath mein kya", "hath me kya",
-            "maine kya pehna", "meri shirt", "mere kapde", "mera chehra", "kya dikh raha", "kya dikh rahi",
-            "look at me", "see me", "can you see me", "what am i doing", "where am i",
-            "what do i look like", "what am i wearing", "what am i holding", "what is in my hand",
-            "what is behind me", "what is around me", "describe what you see",
-            "मुझे देखो", "मैं क्या कर रहा", "मैं क्या कर रही", "मैं कैसा लग", "मैं कैसी लग",
-            "मेरे हाथ में", "मेरे पीछे क्या", "आस पास क्या", "देख कर बता",
-            "আমাকে দেখো", "আমি কী করছি", "আমি কি করছি", "আমার হাতে কী", "আমার হাতে কি", "আমাকে কেমন লাগছে",
-            "ami ki korchi", "amake dekho", "amar hate ki"
+    private fun parseOpenSettings(text: String): VoiceUiCommand.OpenSettings? {
+        val hasOpenVerb = listOf(
+            "open", "khol", "kholo", "chalu", "start", "dikha", "show", "khul", "खोल", "খোলো", "ওপেন"
+        ).any { text.contains(it) }
+        val hasSettingsWord = listOf("setting", "settings", "सेटिंग", "সেটিং").any { text.contains(it) }
+        val sectionPair: Pair<String, String>? = when {
+            (text.contains("wifi") || text.contains("wi-fi") || text.contains("वाईफाई")) && (hasSettingsWord || hasOpenVerb) ->
+                "wifi" to "Wi-Fi Settings"
+            (text.contains("bluetooth") || text.contains("ब्लूटूथ")) && (hasSettingsWord || hasOpenVerb) ->
+                "bluetooth" to "Bluetooth Settings"
+            text.contains("display") && hasSettingsWord ->
+                "display" to "Display Settings"
+            text.contains("brightness") && (hasSettingsWord || hasOpenVerb) ->
+                "display" to "Display Settings"
+            (text.contains("sound") || text.contains("volume")) && hasSettingsWord ->
+                "sound" to "Sound Settings"
+            text.contains("battery") && (hasSettingsWord || hasOpenVerb) ->
+                "battery" to "Battery Settings"
+            text.contains("accessibility") && (hasSettingsWord || hasOpenVerb) ->
+                "accessibility" to "Accessibility Settings"
+            (text.contains("location") || text.contains("gps")) && hasSettingsWord ->
+                "location" to "Location Settings"
+            (text.contains("security") || text.contains("lock")) && hasSettingsWord ->
+                "security" to "Security Settings"
+            hasSettingsWord && (hasOpenVerb || text == "settings" || text == "setting") ->
+                "main" to "Settings"
+            else -> null
+        }
+        return sectionPair?.let { (sec, label) -> VoiceUiCommand.OpenSettings(sec, label) }
+    }
+
+    private fun parseAdjustVolume(text: String): VoiceUiCommand.AdjustVolume? {
+        val hasVolWord = listOf("volume", "sound", "awaz", "awaaz", "aawaz", "आवाज", "आवाज़", "वॉल्यूम", "ভলিউম", "সাউন্ড").any {
+            text.contains(it)
+        }
+        if (!hasVolWord && !text.startsWith("mute") && !text.startsWith("unmute")) return null
+
+        val percentMatch = Regex("(\\d{1,3})\\s*%?").find(text)
+        if (hasVolWord && percentMatch != null) {
+            val pct = percentMatch.groupValues[1].toIntOrNull()?.coerceIn(0, 100)
+            if (pct != null && listOf("set", "kar", "karo", "to", "par", "pe", "%").any { text.contains(it) }) {
+                return VoiceUiCommand.AdjustVolume("$pct", "Volume $pct%")
+            }
+        }
+        return when {
+            text.contains("unmute") -> VoiceUiCommand.AdjustVolume("unmute", "Unmute Volume")
+            text.contains("mute") -> VoiceUiCommand.AdjustVolume("mute", "Mute Volume")
+            listOf("full", "max", "100").any { text.contains(it) } && hasVolWord ->
+                VoiceUiCommand.AdjustVolume("max", "Volume Max")
+            listOf("down", "low", "kam", "ghata", "dheere", "dheema", "decrease", "lower", "कम", "কমাও").any { text.contains(it) } && hasVolWord ->
+                VoiceUiCommand.AdjustVolume("down", "Volume Down")
+            listOf("up", "high", "badha", "bada", "tez", "increase", "raise", "ज्यादा", "बढ़ा", "বাড়াও").any { text.contains(it) } && hasVolWord ->
+                VoiceUiCommand.AdjustVolume("up", "Volume Up")
+            else -> null
+        }
+    }
+
+    private fun parseOpenApp(text: String): VoiceUiCommand.OpenApp? {
+        // Explicit trigger words so conversational questions like "youtube kya hai" still go to AI
+        val hasOpenTrigger = listOf(
+            "open", "launch", "start", "khol", "kholo", "kholna", "kholdo", "khol do", "chalu", "chalao",
+            "on karo", "on kar", "dikhao", "खोलो", "खोल", "चालू", "ओपन", "খোলো", "খুল", "চালু", "ওপেন"
+        ).any { trigger -> text.contains(trigger) }
+        if (!hasOpenTrigger) return null
+
+        // Never hijack questions about how an app works
+        if (listOf("kya hai", "kaise", "why", "what is", "how to", "explain", "batao", "bata").any { text.contains(it) }) {
+            return null
+        }
+
+        val knownApps: List<Pair<List<String>, Pair<String, String>>> = listOf(
+            listOf("whatsapp", "whats app", "wtsp", "whasapp", "व्हाट्सएप", "व्हाट्सऐप", "হোয়াটসঅ্যাপ") to ("whatsapp" to "Open WhatsApp"),
+            listOf("youtube", "you tube", "yt", "यूट्यूब", "ইউটিউব") to ("youtube" to "Open YouTube"),
+            listOf("instagram", "insta", "इंस्टाग्राम", "इंस्टा", "ইনস্টাগ্রাম") to ("instagram" to "Open Instagram"),
+            listOf("chrome", "google chrome", "क्रोम", "ক্রোম") to ("chrome" to "Open Chrome"),
+            listOf("browser", "ब्राउज़र", "ब्राउजर", "ব্রাউজার") to ("browser" to "Open Browser"),
+            listOf("gmail", "email", "mail", "जीमेल", "ईमेल", "জিমেইল") to ("gmail" to "Open Gmail"),
+            listOf("google map", "maps", "map", "मैप", "मैप्स", "ম্যাপ") to ("maps" to "Open Maps"),
+            listOf("telegram", "टेलीग्राम", "টেলিগ্রাম") to ("telegram" to "Open Telegram"),
+            listOf("facebook", "fb", "फेसबुक", "ফেসবুক") to ("facebook" to "Open Facebook"),
+            listOf("spotify", "स्पॉटिफाई", "স্পটিফাই") to ("spotify" to "Open Spotify"),
+            listOf("play store", "playstore", "प्ले स्टोर", "প্লে স্টোর") to ("play store" to "Open Play Store"),
+            listOf("snapchat", "snap chat", "स्नैपचैट", "স্ন্যাপচ্যাট") to ("snapchat" to "Open Snapchat"),
+            listOf("twitter", "x app", "ट्विटर") to ("twitter" to "Open X"),
+            listOf("linkedin", "linked in") to ("linkedin" to "Open LinkedIn"),
+            listOf("netflix", "नेटफ्लिक्स") to ("netflix" to "Open Netflix"),
+            listOf("hotstar", "jiohotstar", "disney") to ("hotstar" to "Open Hotstar"),
+            listOf("jiocinema", "jio cinema", "jiotv", "jio tv") to ("jiocinema" to "Open JioCinema"),
+            listOf("flipkart", "फ्लिपकार्ट") to ("flipkart" to "Open Flipkart"),
+            listOf("amazon", "अमेजन", "अमेज़न") to ("amazon" to "Open Amazon"),
+            listOf("meesho", "मीशो") to ("meesho" to "Open Meesho"),
+            listOf("google pay", "gpay", "g pay", "जीपे") to ("gpay" to "Open Google Pay"),
+            listOf("phonepe", "phone pe", "फोनपे") to ("phonepe" to "Open PhonePe"),
+            listOf("paytm", "पेटीएम") to ("paytm" to "Open Paytm"),
+            listOf("chatgpt", "chat gpt") to ("chatgpt" to "Open ChatGPT"),
+            listOf("calculator", "calc", "कैलकुलेटर", "ক্যালকুলেটর") to ("calculator" to "Open Calculator"),
+            listOf("calendar", "कैलेंडर", "ক্যালেন্ডার") to ("calendar" to "Open Calendar"),
+            listOf("clock", "alarm", "घड़ी", "अलार्म", "ঘড়ি") to ("clock" to "Open Clock"),
+            listOf("messages", "message", "sms", "मैसेज", "মেসেজ") to ("messages" to "Open Messages"),
+            listOf("contacts", "contact", "कॉन्टैक्ट", "কন্টাক্ট") to ("contacts" to "Open Contacts"),
+            listOf("dialer", "phone app", "call app", "डायलर", "फोन ऐप") to ("phone" to "Open Phone"),
+            listOf("music", "गाना", "म्यूजिक") to ("music" to "Open Music"),
+            listOf("zoom", "ज़ूम") to ("zoom" to "Open Zoom"),
+            listOf("discord") to ("discord" to "Open Discord"),
+            listOf("notes", "google keep", "keep notes") to ("notes" to "Open Notes"),
+            listOf("drive", "google drive", "docs") to ("drive" to "Open Google Drive"),
+            listOf("meet", "google meet") to ("meet" to "Open Google Meet")
         )
-        return lookPhrases.any { text.contains(it) }
+
+        // Check word-boundary or substring match for known apps
+        for ((aliases, target) in knownApps) {
+            for (alias in aliases) {
+                val matched = if (alias.length <= 2 && alias.all { it.isLetter() && it.code < 128 }) {
+                    Regex("\\b${Regex.escape(alias)}\\b").containsMatchIn(text)
+                } else {
+                    text.contains(alias)
+                }
+                if (matched) {
+                    return VoiceUiCommand.OpenApp(target.first, target.second)
+                }
+            }
+        }
+
+        // Generic "open <app>" / "<app> kholo" fallback for ANY installed APK (up to 4 words, supports Hindi/Bengali too)
+        val nonAppWords = setOf(
+            "this", "it", "that", "app", "apk", "file", "photo", "image", "pic", "picture", "camera",
+            "gallery", "text", "tax", "box", "screen", "setting", "settings", "workflow", "call",
+            "live", "mic", "mike", "video", "link", "url", "website", "google", "search", "menu",
+            "bar", "tab", "page", "door", "light", "fan", "ac", "tv"
+        )
+        val prefixMatch = Regex("^(?:please\\s+|plz\\s+|zara\\s+|jara\\s+|abhi\\s+)?(?:open|launch|start|kholo|khol|chalu|chalao|ওপেন|খোলো|খুল|खोलो|खोल)\\s+(?:the\\s+|mera\\s+)?(.{2,34})$").find(text)
+        if (prefixMatch != null) {
+            val candidate = prefixMatch.groupValues[1]
+                .replace(Regex("\\s+(?:app|apk|application|game|karo|kar|do|na|please|plz)$"), "")
+                .trim()
+            if (candidate.isNotBlank() && candidate.length >= 2 && candidate !in nonAppWords && candidate.split(" ").size <= 4) {
+                val nice = candidate.replaceFirstChar { it.uppercase() }
+                return VoiceUiCommand.OpenApp(candidate, "Open $nice")
+            }
+        }
+        val suffixMatch = Regex("^(?:please\\s+|plz\\s+|zara\\s+|jara\\s+|abhi\\s+)?(.{2,34}?)\\s+(?:(?:app|apk|application|game)\\s+)?(?:open\\s+karo|open\\s+kar\\s+do|open\\s+kardo|open|kholo|khol\\s+do|kholdo|chalu\\s+karo|chalu\\s+kar|chalao|start\\s+karo|খোলো|খুল|ওপেন|खोलो|खोल|ओपन)$").find(text)
+        if (suffixMatch != null) {
+            val candidate = suffixMatch.groupValues[1].trim()
+            if (candidate.isNotBlank() && candidate.length >= 2 && candidate !in nonAppWords && candidate.split(" ").size <= 4) {
+                val nice = candidate.replaceFirstChar { it.uppercase() }
+                return VoiceUiCommand.OpenApp(candidate, "Open $nice")
+            }
+        }
+
+        return null
     }
 }

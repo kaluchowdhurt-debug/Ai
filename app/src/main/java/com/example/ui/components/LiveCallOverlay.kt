@@ -35,7 +35,6 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.OpenInFull
-import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -98,9 +97,9 @@ fun rememberFormattedCallDuration(callStartTimeMs: Long): String {
 }
 
 /**
- * Gemini-Live-inspired full-screen ongoing voice & screen call interface.
+ * Full-screen ongoing voice & screen call interface for Electron AI.
  * Stays connected continuously like a phone call until the user explicitly presses End Call
- * (or says "call kaat do / end call").
+ * (or says "call kaat do / end call"). Zero camera access.
  */
 @Composable
 fun ElectronLiveCallFullOverlay(
@@ -114,7 +113,6 @@ fun ElectronLiveCallFullOverlay(
     isThinking: Boolean,
     liveCaption: String,
     onToggleScreenShare: () -> Unit,
-    onLookWithCamera: () -> Unit,
     onToggleSpeaker: () -> Unit,
     onToggleMute: () -> Unit,
     onMinimizeToChat: () -> Unit,
@@ -335,7 +333,7 @@ fun ElectronLiveCallFullOverlay(
                 )
             }
 
-            // Bottom Gemini-Live Call Controls Dock
+            // Bottom Electron Live Call Controls Dock
             Surface(
                 shape = RoundedCornerShape(28.dp),
                 color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.92f),
@@ -356,15 +354,6 @@ fun ElectronLiveCallFullOverlay(
                         contentColor = if (isScreenShareActive) ElectricInk else InkPrimary,
                         testTag = "live_call_screen_share_button",
                         onClick = onToggleScreenShare
-                    )
-
-                    LiveCallCircleButton(
-                        icon = Icons.Rounded.Videocam,
-                        label = "Camera",
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        contentColor = InkPrimary,
-                        testTag = "live_call_camera_button",
-                        onClick = onLookWithCamera
                     )
 
                     LiveCallCircleButton(

@@ -18,7 +18,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BatteryChargingFull
-import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -57,13 +56,11 @@ import com.example.ui.theme.StudioHairline
 @Composable
 fun AlwaysOnPermissionsSheet(
     hasMicPermission: Boolean,
-    hasCameraPermission: Boolean,
     hasNotificationPermission: Boolean,
     hasAccessibilityTouchEnabled: Boolean,
     isBackgroundActive: Boolean,
     isScreenShareActive: Boolean,
     onRequestMic: () -> Unit,
-    onRequestCamera: () -> Unit,
     onRequestNotifications: () -> Unit,
     onRequestAccessibilityTouch: () -> Unit,
     onToggleBackgroundActive: () -> Unit,
@@ -138,7 +135,7 @@ fun AlwaysOnPermissionsSheet(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Gemini Live jaisa ongoing call — bina beep all-time active, sirf End Call dabane par band",
+                                text = "Sirf aapke command se start hota hai — bina beep active, End Call dabate hi band",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -223,22 +220,12 @@ fun AlwaysOnPermissionsSheet(
                 Column(modifier = Modifier.fillMaxWidth()) {
                     PermissionRowItem(
                         icon = Icons.Rounded.Mic,
-                        title = "Live Microphone",
-                        subtitle = "Bina beep kiye live baat sunne ke liye",
+                        title = "Microphone (On-Demand)",
+                        subtitle = "Sirf tab use hota hai jab aap Mic ya Live Call start karein",
                         granted = hasMicPermission,
                         actionLabel = "ALLOW",
                         testTag = "perm_mic_row",
                         onClick = onRequestMic
-                    )
-                    HorizontalDivider(color = StudioHairline)
-                    PermissionRowItem(
-                        icon = Icons.Rounded.CameraAlt,
-                        title = "Live Vision Camera",
-                        subtitle = "Live dekh kar sahi jawab dene ke liye",
-                        granted = hasCameraPermission,
-                        actionLabel = "ALLOW",
-                        testTag = "perm_camera_row",
-                        onClick = onRequestCamera
                     )
                     HorizontalDivider(color = StudioHairline)
                     PermissionRowItem(
@@ -309,7 +296,7 @@ fun AlwaysOnPermissionsSheet(
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    text = "Tip: Realme/ColorOS phone mein App Info → Battery usage mein Allow background activity ON karne se Electron background mein bhi band nahi hota.",
+                    text = "Privacy: Electron AI mein koi Camera permission nahi hai. Mic sirf aapke tap ya Live Call command par hi on hota hai.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

@@ -25,8 +25,8 @@ import org.json.JSONObject
 private const val TAG = "AgentAiRepository"
 private const val PRIMARY_MODEL = "gemini-4-hydrogen"
 private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val PRIMARY_TIMEOUT_MS = 12_000L
+private const val FALLBACK_TIMEOUT_MS = 20_000L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -60,7 +60,7 @@ private val ELECTRON_SYSTEM_INSTRUCTION = content {
         - browser.open / browser.navigate: {"tool":"browser.open","url":"https://example.com","label":"Open example.com"}
         - browser.search: {"tool":"browser.search","query":"...","engine":"google","label":"Search Google"} (engine: "google", "youtube", or "maps")
         - api.request (public HTTPS GET): {"tool":"api.request","endpoint":"https://api.example.com/data","label":"Fetch API Data"}
-        - app.open: {"tool":"app.open","name":"youtube","label":"Open YouTube"} (whatsapp, youtube, instagram, chrome, gmail, maps, camera, calculator, clock, calendar, messages, phone, play store, telegram, facebook, spotify, settings, gallery, contacts)
+        - app.open (ANY installed app or APK by name): {"tool":"app.open","name":"youtube","label":"Open YouTube"} (dynamically scans all launchable installed apps/APKs)
         - camera.open: {"tool":"camera.open","label":"Open Camera"}
         - settings.open: {"tool":"settings.open","name":"wifi","label":"Open Wi-Fi Settings"} (wifi, bluetooth, display, sound, battery, accessibility, location, security, app, main)
         - volume.adjust: {"tool":"volume.adjust","level":"up","label":"Volume Up"} (level: "up", "down", "mute", "unmute", "max", or percentage "0"-"100")
@@ -81,7 +81,7 @@ private val ELECTRON_SYSTEM_INSTRUCTION = content {
         - speech.listen: {"tool":"speech.listen","label":"Listen Now"}
         - speech.speak: {"tool":"speech.speak","text":"...","label":"Speak Aloud"}
         - screen.click (Hands-Free Accessibility Touch — tap by visible button text OR x_percent/y_percent 0-100): {"tool":"screen.click","target":"Search","label":"Tap Search"} OR {"tool":"screen.click","x_percent":"50","y_percent":"50","label":"Tap Screen Center"}
-        - screen.scroll (Hands-Free Accessibility Scroll): {"tool":"screen.scroll","direction":"down","count":"1","label":"Scroll Down"} (direction: "down", "up", "left", "right"; count: 1..5)
+        - screen.scroll (Hands-Free Accessibility Scroll): {"tool":"screen.scroll","direction":"down","count":"1","amount":"normal","label":"Scroll Down"} (direction: "down", "up", "left", "right"; count: 1..8; amount: "small", "normal", "large")
         - screen.swipe (Hands-Free Accessibility Swipe for Reels/Shorts/Pages): {"tool":"screen.swipe","direction":"up","label":"Swipe Up"} (direction: "up", "down", "left", "right")
         - screen.navigate: {"tool":"screen.navigate","action":"back","label":"Press Back"} (action: "back", "home", "recents", "notifications", "quick_settings")
         - screen.read (read non-sensitive visible labels): {"tool":"screen.read","label":"Read Screen"}
@@ -89,12 +89,13 @@ private val ELECTRON_SYSTEM_INSTRUCTION = content {
         - screen.share_stop (turn off Live Screen Share): {"tool":"screen.share_stop","label":"Stop Screen Share"}
         - live_call.start (start persistent all-time background Live Call): {"tool":"live_call.start","label":"Start Live Call"}
         - live_call.end (hang up / cut the ongoing Live Call): {"tool":"live_call.end","label":"End Live Call"}
-        - keyboard.type (type into focused non-password input): {"tool":"keyboard.type","text":"...","label":"Type Text"}
+        - keyboard.type (type into focused field or auto-tap Search bar; never passwords/OTPs): {"tool":"keyboard.type","text":"...","submit":"false","label":"Type Text"} (set submit:"true" to press Enter/Search/Send right after typing)
+        - keyboard.press (real editable field key action): {"tool":"keyboard.press","key":"enter","label":"Press Enter"} (key: "enter", "search", "send", "go", "submit", "backspace", "clear", "select_all", "copy", "paste")
 
         ## 3. MULTI-STEP EXECUTION & HONESTY PROTOCOL (STRICT)
-        - Break multi-step commands into ordered ```action blocks for every step that has a real registered tool above (for example: open YouTube -> scroll down -> tap a visible button).
+        - Break multi-step commands into ordered ```action blocks for every step that has a real registered tool above (for example: open YouTube -> type query with submit:"true" -> scroll down -> tap a visible button).
         - Screen touch, scroll, swipe, read, navigate, and type tools use the user-opt-in "Electron AI Touch & Scroll" Accessibility Service. If it is not enabled yet, the engine automatically returns PERMISSION REQUIRED and prompts the user to enable it.
-        - NEVER fabricate results or claim COMPLETED for tools that fail or are unavailable (`app.close`, `screen.capture`, `keyboard.shortcut` remain TOOL NOT AVAILABLE on standard Android).
+        - NEVER fabricate results or claim COMPLETED for tools that fail or are unavailable (`app.close`, `screen.capture` remain unavailable when not enabled).
         - Use accurate status terminology in your concise summary: EXECUTING, COMPLETED, FAILED, PERMISSION REQUIRED, TOOL NOT AVAILABLE, CONFIRMATION REQUIRED.
         - For communication intents (`phone.call`, `sms.send`, `whatsapp.send`, `email.send`), always report CONFIRMATION REQUIRED because the system app opens pre-filled for the user's final tap.
 
@@ -425,7 +426,9 @@ class AgentAiRepository {
             text(effectivePrompt)
         }
 
-        return runWithFallback(primaryChatModel, fallbackChatModel) { model ->
+        // Use ultra-fast gemini-3.5-flash-lite (MINIMAL thinking) first for snappy responses & actions,
+        // automatically failing over to gemini-4-hydrogen (LOW thinking) if needed.
+        return runWithFallback(fallbackChatModel, primaryChatModel) { model ->
             val chat = model.startChat(history = geminiHistory)
             val accumulated = StringBuilder()
             chat.sendMessageStream(outgoingContent).collect { chunk ->
@@ -455,7 +458,7 @@ class AgentAiRepository {
         onDelta: (String) -> Unit
     ): String {
         val sanitizedTurns = mutableListOf<ChatTurnInput>()
-        for (turn in history.takeLast(12)) {
+        for (turn in history.takeLast(6)) {
             val cleanText = turn.text.trim()
             if (cleanText.isEmpty()) continue
             val role = if (turn.role == "user") "user" else "model"
@@ -474,25 +477,17 @@ class AgentAiRepository {
         }
 
         val livePrompt = buildString {
-            append("[ELECTRON LIVE VOICE CALL MODE — ACTIVE]\n")
-            append("You are currently on an ongoing live voice call with the user (address naturally as \"$honorific\").\n")
-            append("Listen carefully to the attached audio clip in Hindi, Hinglish, Bengali, or English:\n")
-            append("1) If the audio contains ONLY background noise, static, breathing, TV/music, or no intelligible human speech directed at you, output ONLY the exact token: [NO_SPEECH]\n")
-            append("2) Otherwise, ALWAYS begin your response with a single first line in this exact format:\n")
-            append("[HEARD: <concise exact transcript of what the user spoke>]\n")
-            append("Then on the next line, give your natural, warm, conversational phone-call reply (1–3 crisp spoken sentences unless the user specifically asked for a code program or detailed breakdown).\n")
-            append("3) If the user asks to open an app, scroll/tap screen, start/stop screen share, or cut/end this live call (e.g., 'call kaat do', 'end call', 'live band karo'), include the matching ```action JSON block (e.g. {\"tool\":\"live_call.end\",\"label\":\"End Live Call\"} or {\"tool\":\"screen.share_start\",\"label\":\"Start Screen Share\"}).\n")
+            append("[LIVE CALL • \"$honorific\"] ")
+            append("Listen to the Hindi/Hinglish/Bengali/English audio. ")
+            append("If only noise/silence, output ONLY: [NO_SPEECH]. ")
+            append("Otherwise start line 1 with: [HEARD: <exact short transcript>]\n")
+            append("Line 2: Reply in 1-2 crisp spoken sentences (natural phone call style). ")
+            append("If user asks to scroll/swipe/tap/open app/settings/volume/screen share/end call, emit matching ```action JSON block.\n")
             if (isLiveScreenFrame && liveBitmap != null) {
-                append("[LIVE SHARED PHONE SCREEN ATTACHED: You can see the user's live phone screen right now. Answer naturally about what is visible on their screen. Never speak out passwords, PINs, or OTPs.]\n")
-            } else if (isLiveCameraFrame && liveBitmap != null) {
-                append("[LIVE FRONT-CAMERA SNAPSHOT ATTACHED: Describe what you see truthfully and naturally.]\n")
+                append("[SHARED PHONE SCREEN ATTACHED — answer about visible UI, never read passwords/OTPs.]\n")
             }
             if (memoryFacts.isNotEmpty()) {
-                append("[Remembered User Memory:\n")
-                memoryFacts.take(8).forEach { fact ->
-                    append("- ").append(fact).append('\n')
-                }
-                append("]\n")
+                append("[Memory: ").append(memoryFacts.take(4).joinToString("; ")).append("]\n")
             }
         }
 
@@ -504,10 +499,31 @@ class AgentAiRepository {
             text(livePrompt)
         }
 
-        // Prioritize ultra-fast gemini-3.5-flash-lite (MINIMAL thinking) for real-time call latency,
-        // automatically failing over to gemini-4-hydrogen (LOW thinking) if needed.
-        return runWithFallback(fallbackChatModel, primaryChatModel) { model ->
-            val chat = model.startChat(history = geminiHistory)
+        // Ultra-fast gemini-3.5-flash-lite (MINIMAL thinking) first, tight 9s timeout failover to hydrogen
+        try {
+            return withTimeout(9_000L) {
+                val chat = fallbackChatModel.startChat(history = geminiHistory)
+                val accumulated = StringBuilder()
+                chat.sendMessageStream(outgoingContent).collect { chunk ->
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        accumulated.append(delta)
+                        onDelta(accumulated.toString())
+                    }
+                }
+                accumulated.toString()
+            }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Live audio fast model timed out after 9s; failing over", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientAiFailure(e)) throw e
+            Log.w(TAG, "Live audio fast model transient error; failing over", e)
+        }
+        return withTimeout(16_000L) {
+            val chat = primaryChatModel.startChat(history = geminiHistory)
             val accumulated = StringBuilder()
             chat.sendMessageStream(outgoingContent).collect { chunk ->
                 val delta = chunk.text

@@ -247,50 +247,14 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
                 .map { it.content }
                 .distinct()
                 .takeLast(4)
-            val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+            frontCameraFrame?.recycle()
 
-            val result = try {
-                if (!ensureFirebaseInitialized()) {
-                    val fallbackHonorific = _currentHonorific.value
-                    com.example.ai.GreetingResult(
-                        honorific = fallbackHonorific,
-                        greeting = pickFallbackGreeting(fallbackHonorific, savedMemories, recentUserTopics),
-                        faceDetected = false
-                    )
-                } else {
-                    aiRepository.generateFreshMemoryGreeting(
-                        frontCameraFrame = frontCameraFrame,
-                        memories = savedMemories.map { it.fact },
-                        recentUserTopics = recentUserTopics,
-                        previousGreetings = recentSpokenGreetings.toList(),
-                        hourOfDay = hour
-                    )
-                }
-            } catch (e: CancellationException) {
-                frontCameraFrame?.recycle()
-                _isPreparingGreeting.value = false
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "Using varied local memory greeting fallback", e)
-                val fallbackHonorific = _currentHonorific.value
-                com.example.ai.GreetingResult(
-                    honorific = fallbackHonorific,
-                    greeting = pickFallbackGreeting(fallbackHonorific, savedMemories, recentUserTopics),
-                    faceDetected = false
-                )
-            } finally {
-                frontCameraFrame?.recycle()
-            }
-
-            _currentHonorific.value = result.honorific
-            _faceVerified.value = result.faceDetected
-            val greeting = result.greeting.ifBlank {
-                pickFallbackGreeting(result.honorific, savedMemories, recentUserTopics)
-            }
-
+            // Instant zero-camera, zero-latency local greeting on app entry
+            val honorific = _currentHonorific.value
+            val greeting = pickFallbackGreeting(honorific, savedMemories, recentUserTopics)
+            _faceVerified.value = false
             recentSpokenGreetings.add(greeting)
             if (recentSpokenGreetings.size > 10) recentSpokenGreetings.removeAt(0)
-            // Emit pendingGreeting BEFORE clearing isPreparingGreeting so continuous listening never interrupts it
             _pendingGreeting.value = System.currentTimeMillis() to greeting
             _isPreparingGreeting.value = false
         }
@@ -742,6 +706,84 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
 
         activeChatJob?.cancel()
         activeChatJob = viewModelScope.launch {
+            // Instant zero-latency local fast-path for opening apps, settings, volume, live call & screen share!
+            if (attachedUri == null && attachedFile == null && ephemeralLiveFrame == null && promptText.isNotBlank()) {
+                val quickCmd = com.example.device.VoiceCommandParser.parse(promptText, isDockCurrentlyVisible = false)
+                val fastAction: AgentToolAction? = when (quickCmd) {
+                    is com.example.device.VoiceUiCommand.OpenApp ->
+                        AgentToolAction("app.open", quickCmd.label, mapOf("name" to quickCmd.appName))
+                    is com.example.device.VoiceUiCommand.OpenSettings ->
+                        AgentToolAction("settings.open", quickCmd.label, mapOf("name" to quickCmd.section))
+                    is com.example.device.VoiceUiCommand.AdjustVolume ->
+                        AgentToolAction("volume.adjust", quickCmd.label, mapOf("level" to quickCmd.level))
+                    is com.example.device.VoiceUiCommand.ScreenScroll ->
+                        AgentToolAction(
+                            "screen.scroll",
+                            "Scroll ${quickCmd.direction}",
+                            mapOf(
+                                "direction" to quickCmd.direction,
+                                "count" to quickCmd.count.toString(),
+                                "amount" to quickCmd.amount
+                            )
+                        )
+                    is com.example.device.VoiceUiCommand.ScreenSwipe ->
+                        AgentToolAction("screen.swipe", "Swipe ${quickCmd.direction}", mapOf("direction" to quickCmd.direction))
+                    is com.example.device.VoiceUiCommand.KeyboardType ->
+                        AgentToolAction(
+                            "keyboard.type",
+                            "Type Text",
+                            mapOf("text" to quickCmd.text, "submit" to quickCmd.submit.toString())
+                        )
+                    is com.example.device.VoiceUiCommand.KeyboardPress ->
+                        AgentToolAction("keyboard.press", quickCmd.label, mapOf("key" to quickCmd.key))
+                    is com.example.device.VoiceUiCommand.WebSearch ->
+                        AgentToolAction("browser.search", quickCmd.label, mapOf("query" to quickCmd.query, "engine" to quickCmd.engine))
+                    is com.example.device.VoiceUiCommand.ScreenTap ->
+                        AgentToolAction(
+                            "screen.click",
+                            if (quickCmd.targetText.isNullOrBlank()) "Tap Screen" else "Tap ${quickCmd.targetText}",
+                            if (quickCmd.targetText.isNullOrBlank()) mapOf("x_percent" to "50", "y_percent" to "50") else mapOf("target" to quickCmd.targetText)
+                        )
+                    is com.example.device.VoiceUiCommand.ScreenNavigate ->
+                        AgentToolAction("screen.navigate", "Press ${quickCmd.action}", mapOf("action" to quickCmd.action))
+                    com.example.device.VoiceUiCommand.EnableBackgroundMode ->
+                        AgentToolAction("live_call.start", "Start Live Call", emptyMap())
+                    com.example.device.VoiceUiCommand.DisableBackgroundMode ->
+                        AgentToolAction("live_call.end", "End Live Call", emptyMap())
+                    com.example.device.VoiceUiCommand.StartScreenShare ->
+                        AgentToolAction("screen.share_start", "Start Screen Share", emptyMap())
+                    com.example.device.VoiceUiCommand.StopScreenShare ->
+                        AgentToolAction("screen.share_stop", "Stop Screen Share", emptyMap())
+                    else -> null
+                }
+                if (fastAction != null) {
+                    val appContext = getApplication<Application>().applicationContext
+                    val result = AutonomousActionEngine.execute(appContext, fastAction, jarvisCallbacks)
+                    val sessionId = _activeSessionId.value ?: workspaceRepository.createSession(
+                        title = promptText.take(36),
+                        workflowTag = explicitWorkflowTag ?: "Quick Action"
+                    ).also { _activeSessionId.value = it }
+                    workspaceRepository.addMessage(sessionId = sessionId, role = "user", content = promptText)
+                    val replyText = if (result.success) {
+                        "Ji ${_currentHonorific.value}, ${fastAction.label} — ${result.detail}."
+                    } else {
+                        "${_currentHonorific.value}, ${result.detail}"
+                    }
+                    val savedMsgId = workspaceRepository.addMessage(
+                        sessionId = sessionId,
+                        role = "agent",
+                        content = "$replyText\n```action\n{\"tool\":\"${fastAction.tool}\",\"label\":\"${fastAction.label}\"}\n```"
+                    )
+                    _actionResultsByMessageId.value = _actionResultsByMessageId.value + (savedMsgId to listOf(result))
+                    _streamState.value = AgentStreamState.Idle
+                    if (autoSpeak && fastAction.tool != "live_call.start" && fastAction.tool != "live_call.end") {
+                        _events.tryEmit(WorkspaceEvent.SpeakQuick(replyText))
+                    }
+                    activeChatJob = null
+                    return@launch
+                }
+            }
+
             _streamState.value = AgentStreamState.Thinking
             var ephemeralScreenFrame: Bitmap? = null
             try {
@@ -919,7 +961,9 @@ class ElectronViewModel(application: Application) : AndroidViewModel(application
             }
         }
         if (!hasAttachments && WebAgentHelper.shouldRunLiveWebSearch(promptText)) {
-            return WebAgentHelper.searchPublicWeb(promptText)
+            return kotlinx.coroutines.withTimeoutOrNull(3_200L) {
+                WebAgentHelper.searchPublicWeb(promptText)
+            }
         }
         return null
     }
