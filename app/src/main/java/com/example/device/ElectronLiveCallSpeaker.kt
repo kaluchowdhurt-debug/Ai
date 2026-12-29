@@ -70,7 +70,7 @@ class ElectronLiveCallSpeaker(context: Context) {
                     val queued = pendingSpeak
                     if (queued != null) {
                         pendingSpeak = null
-                        speakInternal(queued.first, queued.second)
+                        speakInternal(queued.first, flush = true, onDone = queued.second)
                     }
                 }
             }
@@ -101,7 +101,7 @@ class ElectronLiveCallSpeaker(context: Context) {
         }
     }
 
-    fun speak(rawText: String, onDone: (() -> Unit)? = null) {
+    fun speak(rawText: String, flush: Boolean = true, onDone: (() -> Unit)? = null) {
         val clean = sanitizeForSpeech(rawText)
         if (clean.isBlank()) {
             onDone?.invoke()
@@ -113,18 +113,21 @@ class ElectronLiveCallSpeaker(context: Context) {
                 if (tts == null) initEngine()
                 return@post
             }
-            speakInternal(clean, onDone)
+            speakInternal(clean, flush = flush, onDone = onDone)
         }
     }
 
-    private fun speakInternal(cleanText: String, onDone: (() -> Unit)?) {
+    private fun speakInternal(cleanText: String, flush: Boolean, onDone: (() -> Unit)?) {
         val engine = tts ?: run {
             onDone?.invoke()
             return
         }
-        stopInternal()
+        if (flush) {
+            stopInternal()
+        }
         requestAudioFocus()
-        applySpeakerRouting(_isSpeakerOn.value)
+        // Do NOT call applySpeakerRouting() here on every utterance — re-routing Android's
+        // communication device mid-call creates clicks, glitches, and interrupts AudioRecord!
 
         val hasBengali = cleanText.any { it in '\u0980'..'\u09FF' }
         if (hasBengali != isBengaliActive) {
@@ -141,19 +144,81 @@ class ElectronLiveCallSpeaker(context: Context) {
             }
         }
 
-        val uid = "electron_live_call_${UUID.randomUUID()}"
-        currentUtteranceId = uid
-        onCurrentDone = onDone
-        _isSpeaking.value = true
+        val chunks = splitIntoSpeechChunks(cleanText, maxChunkChars = 320)
+        val lastIndex = chunks.lastIndex
+        var lastUid: String? = null
+        var queuedAny = false
 
-        val res = try {
-            engine.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, uid)
-        } catch (_: Exception) {
-            TextToSpeech.ERROR
+        chunks.forEachIndexed { index, chunk ->
+            val uid = "electron_live_call_${UUID.randomUUID()}"
+            val mode = if (index == 0 && flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            if (index == lastIndex) {
+                currentUtteranceId = uid
+                onCurrentDone = onDone
+            }
+            if (!queuedAny) {
+                _isSpeaking.value = true
+            }
+            val res = try {
+                engine.speak(chunk, mode, null, uid)
+            } catch (_: Exception) {
+                TextToSpeech.ERROR
+            }
+            if (res == TextToSpeech.SUCCESS) {
+                queuedAny = true
+                lastUid = uid
+            }
         }
-        if (res != TextToSpeech.SUCCESS) {
+
+        if (!queuedAny || lastUid == null) {
             finishCurrentUtterance()
         }
+    }
+
+    private fun splitIntoSpeechChunks(text: String, maxChunkChars: Int): List<String> {
+        if (text.length <= maxChunkChars) return listOf(text)
+        val sentences = text
+            .split(Regex("(?<=[.!?।\\n])\\s+"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        if (sentences.isEmpty()) return listOf(text)
+
+        val chunks = mutableListOf<String>()
+        val current = StringBuilder()
+        // Speak the first sentence on its own when long so TTS starts fast with zero wait
+        for (sentence in sentences) {
+            if (sentence.length > maxChunkChars) {
+                if (current.isNotEmpty()) {
+                    chunks.add(current.toString().trim())
+                    current.clear()
+                }
+                var start = 0
+                while (start < sentence.length) {
+                    var end = (start + maxChunkChars).coerceAtMost(sentence.length)
+                    if (end < sentence.length) {
+                        val lastSpace = sentence.lastIndexOf(' ', end)
+                        if (lastSpace > start + 40) end = lastSpace
+                    }
+                    chunks.add(sentence.substring(start, end).trim())
+                    start = end
+                }
+            } else if (chunks.isEmpty() && current.isEmpty()) {
+                chunks.add(sentence)
+            } else if (current.length + sentence.length + 1 <= maxChunkChars) {
+                if (current.isNotEmpty()) current.append(' ')
+                current.append(sentence)
+            } else {
+                if (current.isNotEmpty()) {
+                    chunks.add(current.toString().trim())
+                    current.clear()
+                }
+                current.append(sentence)
+            }
+        }
+        if (current.isNotEmpty()) {
+            chunks.add(current.toString().trim())
+        }
+        return chunks.filter { it.isNotBlank() }.ifEmpty { listOf(text) }
     }
 
     fun stop() {

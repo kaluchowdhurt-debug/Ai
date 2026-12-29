@@ -30,6 +30,8 @@ import android.view.accessibility.AccessibilityWindowInfo
 import androidx.core.content.ContextCompat
 import com.example.ai.DeviceAgentRunResult
 import com.example.ai.GeminiDeviceAgent
+import com.example.ai.configureAppCheck
+import com.google.firebase.FirebaseApp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -115,6 +117,9 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
         initServiceTts()
         ensureSpeechRecognizerOnMain(forceRecreate = true)
         serviceScope.launch(Dispatchers.IO) {
+            if (FirebaseApp.getApps(applicationContext).isEmpty()) {
+                configureAppCheck(applicationContext, null)
+            }
             InstalledAppCache.warmUpAsync(applicationContext)
         }
         InstalledAppCache.registerPackageReceiver(applicationContext)
@@ -134,6 +139,9 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                     _screenChangeVersion.value = _screenChangeVersion.value + 1L
                     if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
                         _windowStateVersion.value = _windowStateVersion.value + 1L
+                    }
+                    if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+                        _scrollEventVersion.value = _scrollEventVersion.value + 1L
                     }
                 }
             }
@@ -560,6 +568,9 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
         private val _windowStateVersion = MutableStateFlow(0L)
         val windowStateVersion: StateFlow<Long> = _windowStateVersion.asStateFlow()
 
+        private val _scrollEventVersion = MutableStateFlow(0L)
+        val scrollEventVersion: StateFlow<Long> = _scrollEventVersion.asStateFlow()
+
         private val _isAssistantListening = MutableStateFlow(false)
         val isAssistantListening: StateFlow<Boolean> = _isAssistantListening.asStateFlow()
 
@@ -663,6 +674,19 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                 "wait_screen_change windowSwitch=$expectWindowSwitch changed=$matched ms=$elapsed"
             )
             return matched to elapsed
+        }
+
+        private suspend fun awaitScrollEvent(
+            afterScrollVersion: Long,
+            timeoutMs: Long = 320L
+        ): Boolean {
+            val targetStop = _stopVersion.value
+            return withTimeoutOrNull(timeoutMs.coerceIn(120L, 800L)) {
+                _scrollEventVersion.first { ver ->
+                    ver > afterScrollVersion || stopRequested || _stopVersion.value != targetStop
+                }
+                !stopRequested && _stopVersion.value == targetStop
+            } ?: false
         }
 
         fun isStopRequested(): Boolean = stopRequested
@@ -1140,21 +1164,50 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
 
             // Full distance: vertical 75% <-> 25% (span 50%); horizontal 80% <-> 20% (span 60%)
             // "thoda" (small) = exact half distance centered at 50%
+            // Clamped safely inside [8%..92%] X and [14%..84%] Y to avoid triggering OS back/home edge gestures.
             val halfSpanY = if (isSmall) 0.125f else 0.25f
             val halfSpanX = if (isSmall) 0.15f else 0.30f
-            val centerX = w * 0.50f
-            val centerY = h * 0.50f
+            val minX = w * 0.08f
+            val maxX = w * 0.92f
+            val minY = h * 0.14f
+            val maxY = h * 0.84f
+            val centerX = (w * 0.50f).coerceIn(minX, maxX)
+            val centerY = (h * 0.50f).coerceIn(minY, maxY)
 
             val vector = when (label) {
-                "up" -> ScrollVector(centerX, h * (0.50f - halfSpanY), centerX, h * (0.50f + halfSpanY), "up")
-                "left" -> ScrollVector(w * (0.50f - halfSpanX), centerY, w * (0.50f + halfSpanX), centerY, "left")
-                "right" -> ScrollVector(w * (0.50f + halfSpanX), centerY, w * (0.50f - halfSpanX), centerY, "right")
-                else -> ScrollVector(centerX, h * (0.50f + halfSpanY), centerX, h * (0.50f - halfSpanY), "down")
+                "up" -> ScrollVector(
+                    centerX,
+                    (h * (0.50f - halfSpanY)).coerceIn(minY, maxY),
+                    centerX,
+                    (h * (0.50f + halfSpanY)).coerceIn(minY, maxY),
+                    "up"
+                )
+                "left" -> ScrollVector(
+                    (w * (0.50f - halfSpanX)).coerceIn(minX, maxX),
+                    centerY,
+                    (w * (0.50f + halfSpanX)).coerceIn(minX, maxX),
+                    centerY,
+                    "left"
+                )
+                "right" -> ScrollVector(
+                    (w * (0.50f + halfSpanX)).coerceIn(minX, maxX),
+                    centerY,
+                    (w * (0.50f - halfSpanX)).coerceIn(minX, maxX),
+                    centerY,
+                    "right"
+                )
+                else -> ScrollVector(
+                    centerX,
+                    (h * (0.50f + halfSpanY)).coerceIn(minY, maxY),
+                    centerX,
+                    (h * (0.50f - halfSpanY)).coerceIn(minY, maxY),
+                    "down"
+                )
             }
 
-            // Temporarily make overlay untouchable / collapsed and yield 1 frame so it never blocks the swipe
+            // Temporarily make overlay untouchable / collapsed and settle so it never intercepts the swipe
             service.floatingPanel?.setTouchPassThrough(true)
-            delay(45L)
+            delay(60L)
             stopRequested = false
             var completed = 0
             var usedNodeFallback = false
@@ -1170,7 +1223,7 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                         recordLog("Scroll $label", "STOPPED", "Stopped after $completed step(s)")
                         return@withContext false to "Scroll stopped by user."
                     }
-                    val beforeVer = _screenChangeVersion.value
+                    val beforeScrollVer = _scrollEventVersion.value
                     var stepOk = service.dispatchSwipeGesture(
                         startX = vector.startX,
                         startY = vector.startY,
@@ -1183,17 +1236,14 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                         "gesture_scroll dir=$label step=${step + 1}/$count small=$isSmall ok=$stepOk " +
                             "(${vector.startX.toInt()},${vector.startY.toInt()})->(${vector.endX.toInt()},${vector.endY.toInt()})"
                     )
-                    val screenMoved = if (stepOk) {
-                        awaitScreenChange(
-                            afterScreenVersion = beforeVer,
-                            expectWindowSwitch = false,
-                            timeoutMs = 350L
-                        ).first
+                    // Verify strictly against TYPE_VIEW_SCROLLED so clock ticks / video frames don't fake success
+                    val scrolled = if (stepOk) {
+                        awaitScrollEvent(afterScrollVersion = beforeScrollVer, timeoutMs = 300L)
                     } else {
                         false
                     }
-                    // Fallback to native Accessibility node scroll if gesture failed OR screen didn't actually scroll
-                    if (!stepOk || !screenMoved) {
+                    // Fallback to native Accessibility node scroll if gesture failed OR view didn't scroll
+                    if (!stepOk || !scrolled) {
                         val node = service.findBestScrollableNode(isVertical, scrollNodeAction, w.toInt(), h.toInt())
                         if (node != null && node.performAction(scrollNodeAction)) {
                             stepOk = true
@@ -1205,6 +1255,10 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                         completed++
                     } else if (completed == 0) {
                         break
+                    }
+                    // Brief pause between repeated "N baar" swipes so Android completes momentum cleanly
+                    if (step < count - 1 && !stopRequested) {
+                        delay(120L)
                     }
                 }
             } finally {
@@ -1832,9 +1886,10 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             } else {
                 w >= (screenW * 0.25f) && h >= 48
             }
-            if (fitsAxis && hasAction) {
+            if (fitsAxis && (hasAction || node.isScrollable)) {
+                val actionBoost = if (hasAction) 1_000_000_000_000L else 0L
                 val area = w.toLong() * h.toLong()
-                out.add(node to area)
+                out.add(node to (actionBoost + area))
             }
         }
         for (i in 0 until node.childCount) {

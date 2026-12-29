@@ -16,6 +16,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.CastConnected
@@ -24,6 +25,7 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -60,9 +62,14 @@ fun AlwaysOnPermissionsSheet(
     hasAccessibilityTouchEnabled: Boolean,
     isBackgroundActive: Boolean,
     isScreenShareActive: Boolean,
+    permissionsGrantedCount: Int = 0,
+    permissionsTotalCount: Int = 6,
+    appCount: Int = 0,
     onRequestMic: () -> Unit,
     onRequestNotifications: () -> Unit,
     onRequestAccessibilityTouch: () -> Unit,
+    onOpenAllPermissions: () -> Unit = {},
+    onOpenApps: () -> Unit = {},
     onToggleBackgroundActive: () -> Unit,
     onToggleScreenShare: () -> Unit,
     onOpenAppBatterySettings: () -> Unit,
@@ -99,7 +106,78 @@ fun AlwaysOnPermissionsSheet(
                 }
             }
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(12.dp))
+
+            // Setup readiness quick launchers (All 6 Permissions + Full Installed Apps list)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                val allPermsReady = permissionsGrantedCount >= permissionsTotalCount
+                val permColor = if (allPermsReady) AgentEmerald else StudioAmber
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = permColor.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, permColor.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .clickable(onClick = onOpenAllPermissions)
+                        .testTag("sheet_open_all_permissions_button")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                        modifier = Modifier.padding(horizontal = 10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Shield,
+                            contentDescription = null,
+                            tint = permColor,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Setup $permissionsGrantedCount/$permissionsTotalCount",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = permColor,
+                            maxLines = 1
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = ElectricCyan.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .clickable(onClick = onOpenApps)
+                        .testTag("sheet_open_apps_button")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                        modifier = Modifier.padding(horizontal = 10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Apps,
+                            contentDescription = null,
+                            tint = ElectricCyan,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Apps ($appCount)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = ElectricCyan,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
 
             // 1. Live Background Active master switch
             Surface(
@@ -297,7 +375,7 @@ fun AlwaysOnPermissionsSheet(
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    text = "Privacy: Electron AI mein koi Camera permission nahi hai. Mic sirf aapke tap ya Live Call command par hi on hota hai.",
+                    text = "Privacy: No Camera permission is held. Mic turns on only when you tap Mic or start Live Call. Contacts & Phone are optional for confirmed calls.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

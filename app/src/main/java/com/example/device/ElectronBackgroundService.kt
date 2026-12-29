@@ -22,6 +22,7 @@ import com.example.R
 import com.example.ai.AgentAiRepository
 import com.example.ai.ChatTurnInput
 import com.example.ai.FirebaseRuntimeConfig
+import com.example.ai.configureAppCheck
 import com.example.data.ElectronDatabase
 import com.example.data.WorkspaceRepository
 import com.google.firebase.FirebaseApp
@@ -97,6 +98,12 @@ class ElectronBackgroundService : Service() {
     @Volatile
     private var activeSessionId: Long? = null
 
+    @Volatile
+    private var lastNotificationUpdateMs: Long = 0L
+
+    @Volatile
+    private var lastNotificationStateKey: String = ""
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -114,6 +121,9 @@ class ElectronBackgroundService : Service() {
                 handleBargeIn()
             }
         )
+        serviceScope.launch {
+            InstalledAppCache.warmUpAsync(applicationContext)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -181,6 +191,14 @@ class ElectronBackgroundService : Service() {
         }
 
         acquireWakeLock()
+        if (!wasAlreadyRunning) {
+            if (ElectronAssistantService.isRunning.value) {
+                ElectronAssistantService.stop(applicationContext)
+            }
+            if (ElectronTouchAccessibilityService.isAssistantListening.value) {
+                ElectronTouchAccessibilityService.stopAllAssistantWork()
+            }
+        }
         speaker?.applySpeakerRouting(_isSpeakerOn.value)
         audioEngine?.setMuted(_isMuted.value)
         audioEngine?.start()
@@ -227,25 +245,24 @@ class ElectronBackgroundService : Service() {
 
                 launch {
                     engine.state.collect { audio ->
-                        val prevPhase = _runtimeState.value.audioPhase
                         _runtimeState.update {
                             it.copy(
                                 audioPhase = audio.phase,
                                 audioLevel = audio.audioLevel
                             )
                         }
-                        if (prevPhase != audio.phase && _isRunning.value) {
-                            updateNotificationIfRunning()
-                        }
+                        // Do NOT spam CallStyle nm.notify() on every LISTENING <-> HEARING_USER flicker;
+                        // rapid notification rebuilds cause audio/UI glitches on Android.
                     }
                 }
                 launch {
                     spk.isSpeaking.collect { speaking ->
                         val thinking = _runtimeState.value.isThinking
                         engine.setAssistantBusy(speaking = speaking, thinking = thinking)
+                        val prevSpeaking = _runtimeState.value.isSpeaking
                         _runtimeState.update { it.copy(isSpeaking = speaking) }
-                        if (_isRunning.value) {
-                            updateNotificationIfRunning()
+                        if (_isRunning.value && prevSpeaking != speaking) {
+                            updateNotificationIfRunning(force = false)
                         }
                     }
                 }
@@ -256,7 +273,7 @@ class ElectronBackgroundService : Service() {
         if (watchdogJob?.isActive != true) {
             watchdogJob = serviceScope.launch {
                 while (isActive && _isRunning.value) {
-                    delay(3_000L)
+                    delay(2_500L)
                     if (_isRunning.value && audioEngine?.state?.value?.isActive == false) {
                         Log.i(TAG, "Watchdog restarting live call audio engine")
                         audioEngine?.setMuted(_isMuted.value)
@@ -271,18 +288,30 @@ class ElectronBackgroundService : Service() {
     }
 
     private fun handleBargeIn() {
-        activeTurnJob?.cancel()
-        activeTurnJob = null
+        // Never cancel an in-flight Gemini request due to ambient noise or residual echo.
+        if (_runtimeState.value.isThinking) {
+            Log.d(TAG, "Ignoring barge-in while thinking")
+            return
+        }
+        val wasSpeaking = speaker?.isSpeaking?.value == true || _runtimeState.value.isSpeaking
+        if (!wasSpeaking) return
+        Log.i(TAG, "User barge-in: stopping active TTS speech")
         speaker?.stop()
-        _runtimeState.update { it.copy(isThinking = false, isSpeaking = false) }
+        _runtimeState.update { it.copy(isSpeaking = false) }
         audioEngine?.setAssistantBusy(speaking = false, thinking = false)
     }
 
     private fun ensureFirebaseReady(): Boolean {
         if (FirebaseApp.getApps(applicationContext).isNotEmpty()) return true
         return try {
-            (FirebaseApp.initializeApp(applicationContext)
-                ?: FirebaseRuntimeConfig.initializeFromSavedConfig(applicationContext)) != null
+            val app = FirebaseApp.initializeApp(applicationContext)
+                ?: FirebaseRuntimeConfig.initializeFromSavedConfig(applicationContext)
+            if (app != null) {
+                configureAppCheck(applicationContext, null)
+                true
+            } else {
+                false
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Firebase init failed in background live call", e)
             false
@@ -347,6 +376,11 @@ class ElectronBackgroundService : Service() {
 
     private fun processLiveUtterance(wavBytes: ByteArray) {
         if (!_isRunning.value || _isMuted.value || wavBytes.size < 1024) return
+        // Do not let noise bursts cancel an already running Gemini answer.
+        if (activeTurnJob?.isActive == true && _runtimeState.value.isThinking) {
+            Log.d(TAG, "Ignoring new audio chunk while Gemini turn is in flight")
+            return
+        }
 
         activeTurnJob?.cancel()
         activeTurnJob = serviceScope.launch {
@@ -357,7 +391,7 @@ class ElectronBackgroundService : Service() {
                     liveCaption = "Sun raha hoon…"
                 )
             }
-            updateNotificationIfRunning()
+            updateNotificationIfRunning(force = false)
 
             var ephemeralScreenFrame: Bitmap? = null
             try {
@@ -442,7 +476,8 @@ class ElectronBackgroundService : Service() {
                     content = finalReply
                 )
 
-                val displayCaption = stripActionBlocksForCaption(finalReply)
+                val fullCleanReply = stripActionBlocksForCaption(finalReply)
+                val displayCaption = fullCleanReply.take(240)
                 _runtimeState.update {
                     it.copy(
                         isThinking = false,
@@ -566,15 +601,15 @@ class ElectronBackgroundService : Service() {
                 }
 
                 if (endedByCommand) {
-                    val bye = displayCaption.ifBlank { "Ji $currentHonorific, Electron Live Call kaat diya hai." }
-                    speaker?.speak(bye) {
+                    val bye = fullCleanReply.ifBlank { "Ji $currentHonorific, Electron Live Call kaat diya hai." }
+                    speaker?.speak(bye, onDone = {
                         endCallAndCleanup()
-                    }
+                    })
                 } else if (!directFeedback.isNullOrBlank()) {
                     _runtimeState.update { it.copy(liveCaption = directFeedback) }
                     speaker?.speak(directFeedback)
                 } else {
-                    speaker?.speak(displayCaption.ifBlank { finalReply })
+                    speaker?.speak(fullCleanReply.ifBlank { finalReply })
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.w(TAG, "Live call turn timed out", e)
@@ -633,7 +668,6 @@ class ElectronBackgroundService : Service() {
             .replace(Regex("```action[\\s\\S]*?```", RegexOption.IGNORE_CASE), "")
             .replace(Regex("\\s+"), " ")
             .trim()
-            .take(220)
     }
 
     private fun acquireWakeLock() {
@@ -696,8 +730,21 @@ class ElectronBackgroundService : Service() {
         stopSelf()
     }
 
-    private fun updateNotificationIfRunning() {
+    private fun updateNotificationIfRunning(force: Boolean = true) {
         if (!_isRunning.value) return
+        val state = _runtimeState.value
+        val key = "${_isMuted.value}|${_isSpeakerOn.value}|${ElectronScreenShareService.isSharing.value}|${state.isThinking}|${state.isSpeaking}"
+        val now = System.currentTimeMillis()
+        if (!force && key == lastNotificationStateKey && (now - lastNotificationUpdateMs) < 1_500L) {
+            return
+        }
+        if (!force && (now - lastNotificationUpdateMs) < 600L && key != lastNotificationStateKey) {
+            // Brief cooldown to prevent rapid CallStyle notification thrash
+            lastNotificationStateKey = key
+        } else {
+            lastNotificationStateKey = key
+        }
+        lastNotificationUpdateMs = now
         try {
             val nm = getSystemService(NotificationManager::class.java) ?: return
             nm.notify(NOTIFICATION_ID, buildCallStyleNotification())

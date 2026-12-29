@@ -482,7 +482,7 @@ class AgentAiRepository {
             append("Transcribe the user's Hindi/Hinglish/Bengali/English audio accurately. ")
             append("If ONLY background noise or silence, output ONLY: [NO_SPEECH]. ")
             append("Otherwise start line 1 with: [HEARD: <exact transcript>]\n")
-            append("Line 2: Give an accurate, direct, helpful spoken answer in the SAME language (2-3 crisp natural sentences, no markdown/bullets/emojis). ")
+            append("Line 2: Give a COMPLETE, accurate, clear spoken answer in the SAME language (natural phone call style, no markdown/bullets/emojis — never cut an explanation short mid-way). ")
             append("Never guess facts; if unsure say so honestly. ")
             append("If user asks to open an app, scroll/swipe/tap/type, adjust volume, share screen, lock screen, shutdown/restart/power off (use tool 'device.power_menu' and explain Power menu will open after confirmation), or end call, emit the matching ```action JSON block.\n")
             if (isLiveScreenFrame && liveBitmap != null) {

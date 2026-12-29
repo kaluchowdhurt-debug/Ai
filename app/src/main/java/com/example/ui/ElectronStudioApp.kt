@@ -88,6 +88,7 @@ import com.example.device.ElectronLiveWallpaperService
 import com.example.device.ElectronScreenShareService
 import com.example.device.ElectronTouchAccessibilityService
 import com.example.device.InstalledAppCache
+import com.example.device.ToolExecutionStatus
 import com.example.device.VoiceCommandParser
 import com.example.device.VoiceController
 import com.example.device.VoiceUiCommand
@@ -103,6 +104,7 @@ import com.example.ui.components.PermissionsHubModal
 import com.example.ui.components.SensitiveActionConfirmationDialog
 import com.example.ui.components.SpinningElectron3DLogo
 import com.example.ui.components.openAppDetailsSettings
+import com.example.ui.components.openBatteryOptimizationSettings
 import com.example.ui.components.openOverlaySettings
 import com.example.ui.screens.AgentChatPane
 import com.example.ui.screens.PlannerNotesPane
@@ -758,15 +760,24 @@ fun ElectronStudioApp(
                                     params = mapOf("name" to command.appName)
                                 )
                             )
-                            if (result.success) {
-                                voiceControllerRef?.speakQuickConfirmation(
-                                    "Ji $latestHonorific, ${command.appName} open kar diya hai."
-                                )
-                            } else {
-                                snackbarHostState.showSnackbar(result.detail)
-                                voiceControllerRef?.speakQuickConfirmation(
-                                    "$latestHonorific, ${command.appName} open nahi ho saka."
-                                )
+                            when (result.status) {
+                                ToolExecutionStatus.COMPLETED -> {
+                                    voiceControllerRef?.speakQuickConfirmation(
+                                        "Ji $latestHonorific, ${command.appName} open kar diya hai."
+                                    )
+                                }
+                                ToolExecutionStatus.CONFIRMATION_REQUIRED -> {
+                                    snackbarHostState.showSnackbar(result.detail)
+                                    voiceControllerRef?.speakQuickConfirmation(
+                                        "$latestHonorific, multiple apps match ${command.appName}. Please tap the right one."
+                                    )
+                                }
+                                else -> {
+                                    snackbarHostState.showSnackbar(result.detail)
+                                    voiceControllerRef?.speakQuickConfirmation(
+                                        "$latestHonorific, ${command.appName} open nahi ho saka."
+                                    )
+                                }
                             }
                         }
                     }
@@ -1078,6 +1089,9 @@ fun ElectronStudioApp(
                             snackbarHostState.showSnackbar("Allow Notifications so the Stop control stays visible.")
                         }
                     } else {
+                        if (ElectronBackgroundService.isRunning.value) {
+                            ElectronBackgroundService.stop(context)
+                        }
                         val ok = com.example.device.ElectronAssistantService.start(context)
                         scope.launch {
                             snackbarHostState.showSnackbar(
@@ -1263,6 +1277,9 @@ fun ElectronStudioApp(
                 hasAccessibilityTouchEnabled = isAccessibilityServiceConnected || hasAccessibilityEnabled,
                 isBackgroundActive = isBackgroundActive,
                 isScreenShareActive = isScreenShareActive,
+                permissionsGrantedCount = permHubSnapshot.grantedCount,
+                permissionsTotalCount = permHubSnapshot.totalCount,
+                appCount = cachedApps.size,
                 onRequestMic = {
                     skipNextReturnGreeting = true
                     singleMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -1270,13 +1287,24 @@ fun ElectronStudioApp(
                 onRequestNotifications = {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         skipNextReturnGreeting = true
-                        pendingBgVoiceConfirm = false
-                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        singleNotifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        openAppDetailsSettings(context)
                     }
                 },
                 onRequestAccessibilityTouch = {
                     showPermissionsHub = false
                     showAccessibilityDisclosure = true
+                },
+                onOpenAllPermissions = {
+                    permHubSnapshot = PermissionHubSnapshot.read(context)
+                    showPermissionsHub = false
+                    showPermissionsModal = true
+                },
+                onOpenApps = {
+                    scope.launch { InstalledAppCache.refreshAsync(context) }
+                    showPermissionsHub = false
+                    showAppsModal = true
                 },
                 onToggleBackgroundActive = {
                     if (isBackgroundActive) disableBackgroundMode(false) else enableBackgroundMode(false)
@@ -1288,17 +1316,7 @@ fun ElectronStudioApp(
                 onOpenAppBatterySettings = {
                     skipNextReturnGreeting = true
                     showPermissionsHub = false
-                    try {
-                        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                            data = Uri.fromParts("package", context.packageName, null)
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        }
-                        context.startActivity(intent)
-                    } catch (_: Exception) {
-                        scope.launch {
-                            snackbarHostState.showSnackbar("Open Android Settings → Apps → Electron AI → Battery")
-                        }
-                    }
+                    openBatteryOptimizationSettings(context)
                 },
                 onOpenLiveWallpaper = {
                     skipNextReturnGreeting = true
@@ -1351,7 +1369,13 @@ fun ElectronStudioApp(
                     } else if (!hasAudioPermission) {
                         showPermissionsHub = true
                         scope.launch { snackbarHostState.showSnackbar("Grant Microphone permission first.") }
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission) {
+                        showPermissionsHub = true
+                        scope.launch { snackbarHostState.showSnackbar("Allow Notifications so the Stop control stays visible.") }
                     } else {
+                        if (ElectronBackgroundService.isRunning.value) {
+                            ElectronBackgroundService.stop(context)
+                        }
                         val ok = com.example.device.ElectronAssistantService.start(context)
                         scope.launch {
                             snackbarHostState.showSnackbar(
@@ -1432,6 +1456,10 @@ fun ElectronStudioApp(
                 onOpenAppSettings = {
                     skipNextReturnGreeting = true
                     openAppDetailsSettings(context)
+                },
+                onOpenBatterySettings = {
+                    skipNextReturnGreeting = true
+                    openBatteryOptimizationSettings(context)
                 },
                 onDismiss = { showPermissionsModal = false }
             )

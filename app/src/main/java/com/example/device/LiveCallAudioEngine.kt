@@ -68,6 +68,12 @@ class LiveCallAudioEngine(
     @Volatile
     private var assistantThinking = false
 
+    @Volatile
+    private var speakStartedAtMs = 0L
+
+    @Volatile
+    private var preferredSourceIdx = 0
+
     private val _state = MutableStateFlow(LiveCallAudioState())
     val state: StateFlow<LiveCallAudioState> = _state.asStateFlow()
 
@@ -82,6 +88,9 @@ class LiveCallAudioEngine(
     }
 
     fun setAssistantBusy(speaking: Boolean, thinking: Boolean) {
+        if (speaking && !assistantSpeaking) {
+            speakStartedAtMs = System.currentTimeMillis()
+        }
         assistantSpeaking = speaking
         assistantThinking = thinking
     }
@@ -127,24 +136,27 @@ class LiveCallAudioEngine(
 
     @SuppressLint("MissingPermission")
     private fun createBestAudioRecord(sampleRate: Int, minBuf: Int): AudioRecord? {
-        // VOICE_RECOGNITION gives clean, high-gain pickup in background across Realme/ColorOS/Xiaomi/Samsung
-        // without requiring MODE_IN_COMMUNICATION audio-mode hijacking.
-        val sources = listOf(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+        // Prefer MIC first for reliable background pickup across Realme/ColorOS/Xiaomi/Samsung,
+        // rotating automatically if an OEM returns zeroed buffers for the current source.
+        val allSources = listOf(
             MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
             MediaRecorder.AudioSource.VOICE_COMMUNICATION
         )
-        for (source in sources) {
+        for (offset in allSources.indices) {
+            val idx = (preferredSourceIdx + offset) % allSources.size
+            val source = allSources[idx]
             try {
                 val rec = AudioRecord(
                     source,
                     sampleRate,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
-                    maxOf(minBuf * 3, sampleRate)
+                    maxOf(minBuf * 4, sampleRate)
                 )
                 if (rec.state == AudioRecord.STATE_INITIALIZED) {
-                    Log.i("LiveCallAudioEngine", "AudioRecord initialized with source=$source")
+                    preferredSourceIdx = idx
+                    Log.i("LiveCallAudioEngine", "AudioRecord initialized with source=$source (idx=$idx)")
                     return rec
                 }
                 rec.release()
@@ -203,12 +215,13 @@ class LiveCallAudioEngine(
         val preRollCapacity = 20 // 400ms pre-roll so start of speech is never clipped
         val utteranceStream = ByteArrayOutputStream(sampleRate * 4)
 
-        var noiseFloor = 240.0
+        var noiseFloor = 90.0
         var isRecordingUtterance = false
         var speechStartStreak = 0
         var activeSpeechFrames = 0
         var trailingSilenceFrames = 0
         var totalRecordedFrames = 0
+        var zeroBufferFrames = 0
         var lastUiPushMs = 0L
 
         try {
@@ -221,7 +234,8 @@ class LiveCallAudioEngine(
                     if (readCount < 0) {
                         consecutiveReadErrors++
                         if (consecutiveReadErrors >= 25) {
-                            Log.e("LiveCallAudioEngine", "Repeated AudioRecord read errors ($readCount), stopping for watchdog restart")
+                            Log.e("LiveCallAudioEngine", "Repeated AudioRecord read errors ($readCount), rotating source")
+                            preferredSourceIdx = (preferredSourceIdx + 1) % 3
                             break
                         }
                         try {
@@ -266,15 +280,26 @@ class LiveCallAudioEngine(
                 }
                 val rms = sqrt(sumSq / readCount)
                 val zcr = zeroCrossings.toDouble() / readCount.toDouble()
-                // Wide speech-band ZCR so soft voices and sibilants ("scroll", "stop", "settings") are never dropped
-                val looksLikeVoiceBand = zcr in 0.008..0.55
+                val looksLikeVoiceBand = zcr in 0.005..0.58
+
+                // Detect OEM-silenced AudioRecord returning pure zeros in background -> rotate source automatically
+                if (rms < 1.0 && !muted) {
+                    zeroBufferFrames++
+                    if (zeroBufferFrames >= 120) {
+                        Log.w("LiveCallAudioEngine", "Zeroed mic buffer detected in background — rotating AudioSource")
+                        preferredSourceIdx = (preferredSourceIdx + 1) % 3
+                        break
+                    }
+                } else {
+                    zeroBufferFrames = 0
+                }
 
                 val pcmBytes = shortsToLittleEndianBytes(frameBuffer, readCount)
 
                 // Smooth amplitude for 3D Live Call orb animation
-                val normalizedLevel = ((rms - 90.0) / 1800.0).toFloat().coerceIn(0f, 1f)
+                val normalizedLevel = ((rms - 60.0) / 1400.0).toFloat().coerceIn(0f, 1f)
                 val now = System.currentTimeMillis()
-                if (now - lastUiPushMs >= 75L) {
+                if (now - lastUiPushMs >= 100L) {
                     lastUiPushMs = now
                     val phase = if (isRecordingUtterance) {
                         LiveCallAudioPhase.HEARING_USER
@@ -285,10 +310,21 @@ class LiveCallAudioEngine(
                 }
 
                 val speakingNow = assistantSpeaking
+                val thinkingNow = assistantThinking
+                val inEchoGrace = speakingNow && (now - speakStartedAtMs) < 550L
                 val mediaPlaying = try {
                     audioManager?.isMusicActive == true
                 } catch (_: Exception) {
                     false
+                }
+
+                // NEVER trigger false barge-in while Electron is thinking (cancels Gemini mid-answer!)
+                // or during the first 550ms of TTS start (speaker pop).
+                if (thinkingNow || inEchoGrace) {
+                    speechStartStreak = 0
+                    if (preRollQueue.size >= preRollCapacity) preRollQueue.pollFirst()
+                    preRollQueue.addLast(pcmBytes)
+                    continue
                 }
 
                 if (!isRecordingUtterance) {
@@ -299,17 +335,18 @@ class LiveCallAudioEngine(
                     preRollQueue.addLast(pcmBytes)
 
                     val startThreshold = when {
-                        speakingNow -> maxOf(1450.0, noiseFloor * 4.2)
-                        mediaPlaying -> maxOf(650.0, noiseFloor * 2.6)
-                        else -> maxOf(260.0, noiseFloor * 1.95)
+                        // Require clearly loud, sustained direct voice to interrupt active TTS (prevents speaker-echo cutoffs!)
+                        speakingNow -> maxOf(2250.0, noiseFloor * 5.2)
+                        mediaPlaying -> maxOf(520.0, noiseFloor * 2.4)
+                        else -> maxOf(145.0, noiseFloor * 1.75)
                     }
-                    val requiredFrames = if (speakingNow) 8 else 3 // 160ms barge-in, 60ms instant pickup
+                    val requiredFrames = if (speakingNow) 18 else 3 // 360ms sustained voice to barge-in, 60ms instant pickup idle
 
                     if (rms > startThreshold && looksLikeVoiceBand) {
                         speechStartStreak++
                         if (speechStartStreak >= requiredFrames) {
-                            // Speech confirmed! If Electron was speaking or thinking, trigger live barge-in immediately
-                            if (speakingNow || assistantThinking) {
+                            // Genuine speech confirmed! Only barge-in if actively speaking (never cancel thinking!)
+                            if (speakingNow) {
                                 mainHandler.post { onUserBargeIn() }
                             }
                             isRecordingUtterance = true
@@ -326,9 +363,9 @@ class LiveCallAudioEngine(
                         }
                     } else {
                         speechStartStreak = 0
-                        // Adapt room noise floor gently when idle & assistant isn't speaking
-                        if (!speakingNow && !mediaPlaying) {
-                            noiseFloor = (noiseFloor * 0.96 + rms * 0.04).coerceIn(100.0, 680.0)
+                        // Adapt room noise floor gently ONLY when idle & assistant isn't speaking
+                        if (!speakingNow && !mediaPlaying && rms < 450.0) {
+                            noiseFloor = (noiseFloor * 0.96 + rms * 0.04).coerceIn(40.0, 320.0)
                         }
                     }
                 } else {
@@ -336,7 +373,7 @@ class LiveCallAudioEngine(
                     utteranceStream.write(pcmBytes)
                     totalRecordedFrames++
 
-                    val keepThreshold = maxOf(210.0, noiseFloor * 1.5)
+                    val keepThreshold = maxOf(105.0, noiseFloor * 1.30)
                     if (rms > keepThreshold && looksLikeVoiceBand) {
                         activeSpeechFrames++
                         trailingSilenceFrames = 0
@@ -344,9 +381,9 @@ class LiveCallAudioEngine(
                         trailingSilenceFrames++
                     }
 
-                    // Wait ~760ms (38 frames) of silence so natural pauses don't cut off questions mid-sentence
-                    val reachedPause = trailingSilenceFrames >= 38
-                    val reachedMaxTurn = totalRecordedFrames >= 750
+                    // Wait ~860ms (43 frames) of silence so full sentences are never chopped in half
+                    val reachedPause = trailingSilenceFrames >= 43
+                    val reachedMaxTurn = totalRecordedFrames >= 850
 
                     if (reachedPause || reachedMaxTurn) {
                         isRecordingUtterance = false
