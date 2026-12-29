@@ -6,7 +6,6 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.text.InputType
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -14,10 +13,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
-import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputMethodManager
 import android.widget.Button
-import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -51,10 +47,12 @@ class AccessibilityFloatingPanel(
     private var edgeDotView: View? = null
     private var edgeLabelView: TextView? = null
     private var expandedContainer: LinearLayout? = null
-    private var commandInput: EditText? = null
     private var micButton: Button? = null
+    private var autoScrollChip: Button? = null
+    private var gridChip: Button? = null
     private var timingTextView: TextView? = null
     private var logTextView: TextView? = null
+    private var edgePulseJob: Job? = null
     private var confirmContainer: LinearLayout? = null
     private var confirmTitleView: TextView? = null
     private var confirmDetailView: TextView? = null
@@ -131,15 +129,13 @@ class AccessibilityFloatingPanel(
     }
 
     fun destroy() {
+        edgePulseJob?.cancel()
+        edgePulseJob = null
         hide()
         try {
             scope.cancel()
         } catch (_: Exception) {
         }
-    }
-
-    fun setCommandText(text: String) {
-        commandInput?.setText(text)
     }
 
     /**
@@ -169,9 +165,15 @@ class AccessibilityFloatingPanel(
                 ElectronTouchAccessibilityService.actionLog.collect { entries ->
                     val latest = entries.firstOrNull()
                     logTextView?.text = if (latest != null) {
-                        "${latest.timestamp} • ${latest.status}: ${latest.detail}"
+                        val parts = mutableListOf<String>()
+                        if (latest.heardText.isNotBlank()) parts.add("\"${latest.heardText.take(26)}\"")
+                        if (latest.targetPackage.isNotBlank()) parts.add(latest.targetPackage.substringAfterLast('.'))
+                        parts.add(latest.action)
+                        parts.add(latest.status)
+                        if (latest.durationMs > 0L) parts.add("${latest.durationMs}ms")
+                        "${parts.joinToString(" • ")}\n${latest.detail}"
                     } else {
-                        "Ready — tap MIC or type a command"
+                        "Ready — tap MIC or say 'Suno phone'"
                     }
                 }
             }
@@ -187,17 +189,78 @@ class AccessibilityFloatingPanel(
             }
             launch {
                 ElectronTouchAccessibilityService.isAssistantListening.collect { listening ->
+                    val cmdActive = ElectronTouchAccessibilityService.commandModeActive.value
+                    val secs = ElectronTouchAccessibilityService.commandModeSecondsLeft.value
                     if (listening) {
-                        micButton?.text = "•••"
+                        micButton?.text = "LISTENING…"
                         micButton?.background = roundedBg(colorCoral, dp(10))
+                        micButton?.setTextColor(Color.WHITE)
                         edgeDotView?.background = roundedBg(colorCoral, dp(6))
-                        edgeLabelView?.text = "•••"
+                        edgeLabelView?.text = if (cmdActive && secs > 0) "${secs}s" else "•••"
                     } else {
-                        micButton?.text = "MIC"
+                        micButton?.text = if (cmdActive && secs > 0) "MIC (${secs}s)" else "MIC — TAP TO SPEAK"
                         micButton?.background = roundedBg(colorCard, dp(10), colorCyan, dp(1))
+                        micButton?.setTextColor(colorCyan)
+                        edgeDotView?.background = roundedBg(if (cmdActive) colorCyan else colorEmerald, dp(6))
+                        edgeLabelView?.text = if (cmdActive && secs > 0) "${secs}s" else "E"
+                    }
+                }
+            }
+            launch {
+                ElectronTouchAccessibilityService.commandModeActive.collect { active ->
+                    edgePulseJob?.cancel()
+                    if (active) {
+                        edgeButtonContainer?.background = roundedBg(Color.parseColor("#EE082F49"), dp(22), colorCyan, dp(2))
+                        edgeDotView?.background = roundedBg(colorCyan, dp(6))
+                        edgePulseJob = scope.launch {
+                            var bright = true
+                            while (ElectronTouchAccessibilityService.commandModeActive.value) {
+                                edgeButtonContainer?.alpha = if (bright) 1.0f else 0.72f
+                                bright = !bright
+                                kotlinx.coroutines.delay(500L)
+                            }
+                            edgeButtonContainer?.alpha = 1.0f
+                        }
+                    } else {
+                        edgeButtonContainer?.alpha = 1.0f
+                        edgeButtonContainer?.background = roundedBg(colorSurface, dp(22), colorCyan, dp(1))
                         edgeDotView?.background = roundedBg(colorEmerald, dp(6))
                         edgeLabelView?.text = "E"
                     }
+                }
+            }
+            launch {
+                ElectronTouchAccessibilityService.commandModeSecondsLeft.collect { secs ->
+                    if (ElectronTouchAccessibilityService.commandModeActive.value && secs > 0) {
+                        edgeLabelView?.text = "${secs}s"
+                        if (!ElectronTouchAccessibilityService.isAssistantListening.value) {
+                            micButton?.text = "MIC (${secs}s)"
+                        }
+                    }
+                }
+            }
+            launch {
+                ElectronTouchAccessibilityService.isContinuousScrolling.collect { active ->
+                    autoScrollChip?.text = if (active) "Stop Auto" else "Auto ↓"
+                    autoScrollChip?.background = roundedBg(
+                        if (active) colorCoral else colorCard,
+                        dp(10),
+                        if (active) colorCoral else colorBorder,
+                        dp(1)
+                    )
+                    autoScrollChip?.setTextColor(if (active) Color.WHITE else colorTextPrimary)
+                }
+            }
+            launch {
+                ElectronTouchAccessibilityService.isGridVisible.collect { visible ->
+                    gridChip?.text = if (visible) "Hide Grid" else "Grid"
+                    gridChip?.background = roundedBg(
+                        if (visible) colorCyan else colorCard,
+                        dp(10),
+                        colorCyan,
+                        dp(1)
+                    )
+                    gridChip?.setTextColor(if (visible) colorCyanDark else colorCyan)
                 }
             }
             launch {
@@ -352,14 +415,10 @@ class AccessibilityFloatingPanel(
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val minBtn = smallHeaderButton("–") {
-            setInputFocusable(false)
-            hideSoftKeyboard()
             isExpanded = false
             updateModeVisibility()
         }
         val closeBtn = smallHeaderButton("×") {
-            setInputFocusable(false)
-            hideSoftKeyboard()
             ElectronTouchAccessibilityService.hideFloatingPanel()
         }
         headerTitleView = headerTitle
@@ -512,89 +571,28 @@ class AccessibilityFloatingPanel(
         pickerChoicesLayout = pChoices
         panel.addView(pickerBox)
 
-        // Command input row + RUN + MIC (on-demand only!)
-        val inputRow = LinearLayout(service).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        // Full-width MIC row (NO text input so panel stays permanently FLAG_NOT_FOCUSABLE)
+        val micBtn = Button(service).apply {
+            text = "MIC — TAP TO SPEAK"
+            isAllCaps = false
+            setTextColor(colorCyan)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            background = roundedBg(colorCard, dp(10), colorCyan, dp(1))
+            minHeight = dp(44)
+            minimumHeight = dp(44)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(8) }
-        }
-        val input = EditText(service).apply {
-            hint = "Command or question…"
-            setHintTextColor(colorTextSecondary)
-            setTextColor(colorTextPrimary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            isSingleLine = true
-            inputType = InputType.TYPE_CLASS_TEXT
-            imeOptions = EditorInfo.IME_ACTION_GO
-            background = roundedBg(colorCard, dp(10), colorBorder, dp(1))
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(6)
-            }
-            setOnTouchListener { _, event ->
-                if (event.action == MotionEvent.ACTION_DOWN) {
-                    setInputFocusable(true)
-                    requestFocus()
-                    showSoftKeyboard(this)
-                }
-                false
-            }
-            setOnEditorActionListener { _, actionId, _ ->
-                if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE) {
-                    submitCommandFromInput()
-                    true
-                } else {
-                    false
-                }
-            }
-        }
-        val runBtn = Button(service).apply {
-            text = "RUN"
-            isAllCaps = false
-            setTextColor(colorCyanDark)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.DEFAULT_BOLD
-            background = roundedBg(colorCyan, dp(10))
-            minHeight = dp(38)
-            minimumHeight = dp(38)
-            minWidth = dp(48)
-            minimumWidth = dp(48)
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(6) }
-            setOnClickListener { submitCommandFromInput() }
-        }
-        val micBtn = Button(service).apply {
-            text = "MIC"
-            isAllCaps = false
-            setTextColor(colorCyan)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.DEFAULT_BOLD
-            background = roundedBg(colorCard, dp(10), colorCyan, dp(1))
-            minHeight = dp(38)
-            minimumHeight = dp(38)
-            minWidth = dp(48)
-            minimumWidth = dp(48)
-            setPadding(dp(10), dp(4), dp(10), dp(4))
             setOnClickListener {
-                setInputFocusable(false)
-                hideSoftKeyboard()
                 ElectronTouchAccessibilityService.toggleAssistantMic()
             }
         }
-        commandInput = input
         micButton = micBtn
-        inputRow.addView(input)
-        inputRow.addView(runBtn)
-        inputRow.addView(micBtn)
-        panel.addView(inputRow)
+        panel.addView(micBtn)
 
-        // Quick action chips row
+        // Quick action chips row (direct Kotlin actions, zero focus steal)
         val chipsScroll = HorizontalScrollView(service).apply {
             isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
@@ -603,25 +601,15 @@ class AccessibilityFloatingPanel(
             ).apply { bottomMargin = dp(8) }
         }
         val chipsRow = LinearLayout(service).apply { orientation = LinearLayout.HORIZONTAL }
-        listOf(
-            "Down" to "scroll down",
-            "Up" to "scroll up",
-            "Thoda ↓" to "thoda neeche",
-            "Left" to "scroll left",
-            "Right" to "scroll right",
-            "Back" to "back",
-            "Home" to "home",
-            "Recents" to "recents",
-            "Close" to "close app"
-        ).forEach { (label, cmdText) ->
+        fun addChip(label: String, onClick: () -> Unit): Button {
             val chip = Button(service).apply {
                 text = label
                 isAllCaps = false
                 setTextColor(colorTextPrimary)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 background = roundedBg(colorCard, dp(10), colorBorder, dp(1))
-                minHeight = dp(34)
-                minimumHeight = dp(34)
+                minHeight = dp(36)
+                minimumHeight = dp(36)
                 minWidth = dp(48)
                 minimumWidth = dp(48)
                 setPadding(dp(10), dp(4), dp(10), dp(4))
@@ -629,13 +617,48 @@ class AccessibilityFloatingPanel(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { marginEnd = dp(6) }
-                setOnClickListener {
-                    isExpanded = false
-                    updateModeVisibility()
-                    ElectronTouchAccessibilityService.submitAssistantCommand(cmdText, speakReply = false)
-                }
+                setOnClickListener { onClick() }
             }
             chipsRow.addView(chip)
+            return chip
+        }
+        addChip("Down") {
+            isExpanded = false
+            updateModeVisibility()
+            ElectronTouchAccessibilityService.submitAssistantCommand("scroll down", speakReply = false)
+        }
+        addChip("Up") {
+            isExpanded = false
+            updateModeVisibility()
+            ElectronTouchAccessibilityService.submitAssistantCommand("scroll up", speakReply = false)
+        }
+        autoScrollChip = addChip("Auto ↓") {
+            if (ElectronTouchAccessibilityService.isContinuousScrolling.value) {
+                ElectronTouchAccessibilityService.stopContinuousScroll()
+            } else {
+                isExpanded = false
+                updateModeVisibility()
+                ElectronTouchAccessibilityService.startContinuousScroll("down")
+            }
+        }
+        addChip("Play") { ElectronTouchAccessibilityService.dispatchMediaKey("play") }
+        addChip("Pause") { ElectronTouchAccessibilityService.dispatchMediaKey("pause") }
+        addChip("Next") { ElectronTouchAccessibilityService.dispatchMediaKey("next") }
+        addChip("Prev") { ElectronTouchAccessibilityService.dispatchMediaKey("previous") }
+        addChip("Back") {
+            isExpanded = false
+            updateModeVisibility()
+            ElectronTouchAccessibilityService.submitAssistantCommand("back", speakReply = false)
+        }
+        addChip("Home") {
+            isExpanded = false
+            updateModeVisibility()
+            ElectronTouchAccessibilityService.submitAssistantCommand("home", speakReply = false)
+        }
+        gridChip = addChip("Grid") {
+            isExpanded = false
+            updateModeVisibility()
+            ElectronTouchAccessibilityService.toggleGridOverlay()
         }
         chipsScroll.addView(chipsRow)
         panel.addView(chipsScroll)
@@ -660,12 +683,13 @@ class AccessibilityFloatingPanel(
         }
         panel.addView(stopBtn)
 
-        // Latest Action Log Line
+        // Latest Proof Log Line
         val logView = TextView(service).apply {
-            text = "Ready — tap MIC or type a command"
+            text = "Ready — tap MIC or say 'Suno phone'"
             setTextColor(colorTextSecondary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            maxLines = 2
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            typeface = Typeface.MONOSPACE
+            maxLines = 3
             ellipsize = TextUtils.TruncateAt.END
             background = roundedBg(colorCard, dp(8), colorBorder, dp(1))
             setPadding(dp(8), dp(6), dp(8), dp(6))
@@ -735,53 +759,15 @@ class AccessibilityFloatingPanel(
         updateWindowLayout()
     }
 
-    private fun setInputFocusable(focusable: Boolean) {
-        val lp = params ?: return
-        val nextFlags = if (focusable) {
-            lp.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
-        } else {
-            lp.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-        }
-        if (nextFlags != lp.flags) {
-            lp.flags = nextFlags
-            updateWindowLayout()
-        }
-    }
-
     private fun updateWindowLayout() {
         val view = rootView ?: return
         val lp = params ?: return
         if (!isAttached) return
+        // Permanently enforce FLAG_NOT_FOCUSABLE so the overlay never steals focus from external apps
+        lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
         try {
             windowManager.updateViewLayout(view, lp)
         } catch (_: Exception) {
-        }
-    }
-
-    private fun showSoftKeyboard(view: View) {
-        try {
-            val imm = service.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-            imm?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun hideSoftKeyboard() {
-        val view = commandInput ?: return
-        try {
-            val imm = service.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-            imm?.hideSoftInputFromWindow(view.windowToken, 0)
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun submitCommandFromInput() {
-        val text = commandInput?.text?.toString()?.trim().orEmpty()
-        commandInput?.setText("")
-        setInputFocusable(false)
-        hideSoftKeyboard()
-        if (text.isNotEmpty()) {
-            ElectronTouchAccessibilityService.submitAssistantCommand(text, speakReply = true)
         }
     }
 

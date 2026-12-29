@@ -1194,6 +1194,88 @@ object GeminiDeviceAgent {
         speechElapsedMs: Long?,
         onStepUpdate: ((AgentLoopStatus) -> Unit)?
     ): DeviceAgentRunResult {
+        val directResult: Pair<Boolean, String>? = when (localMatch) {
+            is FastLocalCommandMatcher.LocalMatch.MediaAction ->
+                ElectronTouchAccessibilityService.dispatchMediaKey(localMatch.action)
+            is FastLocalCommandMatcher.LocalMatch.ContinuousScroll -> {
+                val ok = ElectronTouchAccessibilityService.startContinuousScroll(localMatch.direction)
+                ok to (if (ok) "Auto-scrolling ${localMatch.direction}. Say ruko to stop." else "Enable Accessibility Service first.")
+            }
+            is FastLocalCommandMatcher.LocalMatch.StopCommand -> {
+                ElectronTouchAccessibilityService.stopAllActions()
+                true to "Stopped."
+            }
+            is FastLocalCommandMatcher.LocalMatch.WakeCommandMode -> {
+                ElectronTouchAccessibilityService.enterCommandMode(30)
+                true to "Command mode active for 30 seconds."
+            }
+            is FastLocalCommandMatcher.LocalMatch.GridShow -> {
+                val ok = ElectronTouchAccessibilityService.showNumberedGrid()
+                ok to (if (ok) "Numbered grid (1-24) shown." else "Enable Accessibility Service first.")
+            }
+            is FastLocalCommandMatcher.LocalMatch.GridHide -> {
+                ElectronTouchAccessibilityService.hideNumberedGrid()
+                true to "Grid hidden."
+            }
+            is FastLocalCommandMatcher.LocalMatch.GridTapCell ->
+                false to "Tap the floating mic while grid is open to select cell #${localMatch.number}."
+            is FastLocalCommandMatcher.LocalMatch.RingerMode ->
+                com.example.device.SystemControlEngine.setRingerOrDndMode(context, localMatch.mode)
+            is FastLocalCommandMatcher.LocalMatch.Brightness ->
+                if (localMatch.percent != null) {
+                    com.example.device.SystemControlEngine.setBrightnessPercent(context, localMatch.percent)
+                } else {
+                    com.example.device.SystemControlEngine.adjustBrightness(context, localMatch.delta ?: 20)
+                }
+            is FastLocalCommandMatcher.LocalMatch.ScreenTimeout ->
+                com.example.device.SystemControlEngine.setScreenTimeoutSeconds(context, localMatch.seconds)
+            is FastLocalCommandMatcher.LocalMatch.PowerAction ->
+                if (localMatch.kind == "lock") {
+                    com.example.device.SystemControlEngine.lockScreenNow(context)
+                } else {
+                    null
+                }
+            else -> null
+        }
+
+        if (directResult != null) {
+            val totalMs = SystemClock.elapsedRealtime() - commandStartMs
+            val snap = CommandTimingSnapshot(
+                speechMs = speechElapsedMs ?: 0L,
+                aiMs = 0L,
+                actionMs = totalMs,
+                totalMs = totalMs,
+                source = "LOCAL",
+                summary = directResult.second,
+                isError = !directResult.first
+            )
+            _timings.value = snap
+            updateStatus(
+                AgentLoopStatus(
+                    isRunning = false,
+                    currentStep = 1,
+                    maxSteps = 1,
+                    goal = cleanGoal,
+                    lastStepSummary = directResult.second,
+                    source = "LOCAL",
+                    totalMs = totalMs,
+                    timing = snap,
+                    errorMessage = if (directResult.first) null else directResult.second
+                ),
+                onStepUpdate
+            )
+            return DeviceAgentRunResult(
+                finalMessage = directResult.second,
+                stepsExecuted = 1,
+                stoppedByUser = false,
+                reachedStepLimit = false,
+                usedAi = false,
+                totalMs = totalMs,
+                timing = snap,
+                errorMessage = if (directResult.first) null else directResult.second
+            )
+        }
+
         val action = when (localMatch) {
             is FastLocalCommandMatcher.LocalMatch.OpenApp ->
                 AgentToolAction("app.open", "Open ${localMatch.appName}", mapOf("name" to localMatch.appName))
@@ -1219,6 +1301,7 @@ object GeminiDeviceAgent {
                 } else {
                     AgentToolAction("device.power_menu", "Open Power Menu", emptyMap())
                 }
+            else -> return DeviceAgentRunResult("Unsupported local match.", 0, false, false, usedAi = false)
         }
 
         val actionStart = SystemClock.elapsedRealtime()

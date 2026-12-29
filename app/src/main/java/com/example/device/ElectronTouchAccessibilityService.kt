@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Path
 import android.graphics.Rect
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -23,7 +24,9 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import android.view.KeyEvent
 import android.view.WindowManager
+import android.widget.Toast
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
@@ -50,6 +53,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
@@ -58,7 +62,11 @@ data class AccessibilityLogEntry(
     val timestamp: String,
     val action: String,
     val status: String,
-    val detail: String
+    val detail: String,
+    val heardText: String = "",
+    val targetPackage: String = "",
+    val durationMs: Long = 0L,
+    val success: Boolean? = null
 )
 
 data class PendingSensitiveConfirmation(
@@ -96,24 +104,42 @@ data class AgentScreenSnapshot(
 class ElectronTouchAccessibilityService : AccessibilityService() {
 
     private var floatingPanel: AccessibilityFloatingPanel? = null
+    private var gridOverlay: NumberedGridOverlay? = null
+    private var callAudioPipe: CallModeAudioPipe? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var activeCommandJob: Job? = null
+    private var continuousScrollJob: Job? = null
+    private var commandModeJob: Job? = null
+    private var commandModeEndElapsedMs = 0L
+    private var autoRearmListenRunnable: Runnable? = null
 
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var pendingUtterance: Pair<String, Boolean>? = null
 
     private var speechRecognizer: SpeechRecognizer? = null
+    private var usingOnDeviceRecognizer = false
     private var speechStartMs = 0L
     private var isListeningActive = false
     private var isRecreatingRecognizer = false
+    private val utteranceActionHandled = AtomicBoolean(false)
+    private var lastHeardUtterance = ""
+    private var lastExecutedCommand = ""
+    private var lastExecutedPackage = ""
+    private var awaitingVoiceCorrectionFor: String? = null
+    private var lastTtsRepairMs = 0L
+    private var lastSpeechRepairMs = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
         _isConnected.value = true
+        SelfHealEngine.init(applicationContext)
+        SelfHealEngine.updateEngineStatus(accessibilityStatus = "ON")
         floatingPanel = AccessibilityFloatingPanel(this)
+        gridOverlay = NumberedGridOverlay(this)
+        callAudioPipe = CallModeAudioPipe(this)
         initServiceTts()
         ensureSpeechRecognizerOnMain(forceRecreate = true)
         serviceScope.launch(Dispatchers.IO) {
@@ -156,6 +182,7 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
         teardownServiceResources()
         instance = null
         _isConnected.value = false
+        SelfHealEngine.updateEngineStatus(accessibilityStatus = "OFF", speechStatus = "IDLE", ttsStatus = "IDLE")
         recordLog("Service", "OFF", "Accessibility service disconnected")
         return super.onUnbind(intent)
     }
@@ -164,6 +191,7 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
         teardownServiceResources()
         instance = null
         _isConnected.value = false
+        SelfHealEngine.updateEngineStatus(accessibilityStatus = "OFF", speechStatus = "IDLE", ttsStatus = "IDLE")
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -171,6 +199,11 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
     private fun teardownServiceResources() {
         InstalledAppCache.unregisterPackageReceiver(applicationContext)
         stopAllAssistantWorkInternal()
+        callAudioPipe?.stop()
+        callAudioPipe = null
+        gridOverlay?.hide()
+        gridOverlay = null
+        _isGridVisible.value = false
         destroySpeechRecognizerOnMain()
         try {
             tts?.stop()
@@ -199,33 +232,83 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                     engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                         override fun onStart(utteranceId: String?) {
                             _isAssistantSpeaking.value = true
+                            SelfHealEngine.updateEngineStatus(ttsStatus = "SPEAKING")
                         }
 
                         override fun onDone(utteranceId: String?) {
                             _isAssistantSpeaking.value = false
+                            SelfHealEngine.updateEngineStatus(ttsStatus = "READY")
                         }
 
                         @Deprecated("Deprecated in Java")
                         override fun onError(utteranceId: String?) {
                             _isAssistantSpeaking.value = false
+                            SelfHealEngine.updateEngineStatus(ttsStatus = "ERROR")
+                            mainHandler.post { repairTtsOnMain("Utterance error — rebuilt TTS") }
                         }
 
                         override fun onError(utteranceId: String?, errorCode: Int) {
                             _isAssistantSpeaking.value = false
+                            SelfHealEngine.updateEngineStatus(ttsStatus = "ERROR")
+                            mainHandler.post { repairTtsOnMain("TTS error $errorCode — rebuilt TTS") }
                         }
                     })
                     ttsReady = true
+                    SelfHealEngine.updateEngineStatus(ttsStatus = "READY")
                     pendingUtterance?.let { (text, flush) ->
                         pendingUtterance = null
                         speakOnService(text, flushQueue = flush)
                     }
                 } else {
+                    SelfHealEngine.updateEngineStatus(ttsStatus = "ERROR")
                     Log.w("ElectronPerf", "service_tts_init_failed status=$status")
                 }
             }
         } catch (e: Exception) {
+            SelfHealEngine.updateEngineStatus(ttsStatus = "ERROR")
             Log.e("ElectronPerf", "service_tts_error msg=${e.localizedMessage}", e)
         }
+    }
+
+    private fun repairTtsOnMain(reason: String, force: Boolean = false) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { repairTtsOnMain(reason, force) }
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - lastTtsRepairMs < 2_500L) return
+        lastTtsRepairMs = now
+        SelfHealEngine.updateEngineStatus(ttsStatus = "REPAIRING")
+        try {
+            tts?.stop()
+            tts?.shutdown()
+        } catch (_: Exception) {
+        }
+        tts = null
+        ttsReady = false
+        _isAssistantSpeaking.value = false
+        initServiceTts()
+        SelfHealEngine.recordEngineRepair(applicationContext, "TTS", reason)
+    }
+
+    private fun repairEnginesOnMain(reason: String) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { repairEnginesOnMain(reason) }
+            return
+        }
+        stopContinuousScrollInternal()
+        callAudioPipe?.stop()
+        SelfHealEngine.updateEngineStatus(
+            speechStatus = "REPAIRING",
+            ttsStatus = "REPAIRING",
+            audioStatus = "RESETTING"
+        )
+        destroySpeechRecognizerOnMain()
+        ensureSpeechRecognizerOnMain(forceRecreate = true)
+        repairTtsOnMain(reason = reason, force = true)
+        SelfHealEngine.updateEngineStatus(audioStatus = "READY")
+        SelfHealEngine.recordEngineRepair(applicationContext, "Speech & Audio", reason)
+        recordLog("Self-Heal", "REPAIRED", "Reset Speech, TTS & Audio engines")
     }
 
     private fun speakOnService(rawText: String, flushQueue: Boolean) {
@@ -239,10 +322,18 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
         try {
             val mode = if (flushQueue) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
             val id = "electron_svc_${UUID.randomUUID()}"
-            tts?.speak(text, mode, null, id)
-            _isAssistantSpeaking.value = true
+            val res = tts?.speak(text, mode, null, id)
+            if (res == TextToSpeech.ERROR) {
+                pendingUtterance = text to flushQueue
+                repairTtsOnMain("speak() returned ERROR — auto-repaired")
+            } else {
+                _isAssistantSpeaking.value = true
+                SelfHealEngine.updateEngineStatus(ttsStatus = "SPEAKING")
+            }
         } catch (e: Exception) {
             Log.w("ElectronPerf", "service_tts_speak_error msg=${e.localizedMessage}")
+            pendingUtterance = text to flushQueue
+            repairTtsOnMain("Exception in speak() — auto-repaired")
         }
     }
 
@@ -253,10 +344,14 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
         } catch (_: Exception) {
         }
         _isAssistantSpeaking.value = false
+        if (ttsReady) {
+            SelfHealEngine.updateEngineStatus(ttsStatus = "READY")
+        }
     }
 
     /**
      * Always creates SpeechRecognizer strictly on the main thread.
+     * Prefers on-device SpeechRecognizer (API 31+) when available for lowest latency.
      * After any error (including ERROR_RECOGNIZER_BUSY), destroys and recreates a clean instance.
      */
     private fun ensureSpeechRecognizerOnMain(forceRecreate: Boolean = false) {
@@ -268,25 +363,60 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             destroySpeechRecognizerOnMain()
         }
         if (speechRecognizer != null) return
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+        val onDeviceAvailable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            try {
+                SpeechRecognizer.isOnDeviceRecognitionAvailable(this)
+            } catch (_: Exception) {
+                false
+            }
+        val standardAvailable = SpeechRecognizer.isRecognitionAvailable(this)
+        if (!onDeviceAvailable && !standardAvailable) {
+            SelfHealEngine.updateEngineStatus(speechStatus = "ERROR")
             Log.w("ElectronPerf", "speech_unavailable on device")
             return
         }
         try {
-            val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+            val recognizer = if (onDeviceAvailable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                usingOnDeviceRecognizer = true
+                SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+            } else {
+                usingOnDeviceRecognizer = false
+                SpeechRecognizer.createSpeechRecognizer(this)
+            }
             recognizer.setRecognitionListener(serviceRecognitionListener)
             speechRecognizer = recognizer
             isRecreatingRecognizer = false
-            Log.d("ElectronPerf", "speech_recognizer_created main_thread=true")
+            SelfHealEngine.updateEngineStatus(speechStatus = "READY")
+            val engineTag = if (usingOnDeviceRecognizer) "on_device" else "standard"
+            Log.i("ElectronPerf", "speech_recognizer_created engine=$engineTag main_thread=true")
         } catch (e: Exception) {
+            if (onDeviceAvailable && standardAvailable) {
+                try {
+                    usingOnDeviceRecognizer = false
+                    val fallback = SpeechRecognizer.createSpeechRecognizer(this)
+                    fallback.setRecognitionListener(serviceRecognitionListener)
+                    speechRecognizer = fallback
+                    isRecreatingRecognizer = false
+                    SelfHealEngine.updateEngineStatus(speechStatus = "READY")
+                    Log.w("ElectronPerf", "on_device_create_failed_fallback_standard msg=${e.localizedMessage}")
+                    return
+                } catch (e2: Exception) {
+                    Log.e("ElectronPerf", "speech_recognizer_fallback_error msg=${e2.localizedMessage}", e2)
+                }
+            }
             speechRecognizer = null
+            SelfHealEngine.updateEngineStatus(speechStatus = "ERROR")
             Log.e("ElectronPerf", "speech_recognizer_create_error msg=${e.localizedMessage}", e)
         }
     }
 
     private fun destroySpeechRecognizerOnMain() {
+        autoRearmListenRunnable?.let { mainHandler.removeCallbacks(it) }
+        autoRearmListenRunnable = null
+        callAudioPipe?.stop()
         isListeningActive = false
         _isAssistantListening.value = false
+        SelfHealEngine.updateEngineStatus(speechStatus = "IDLE")
         val old = speechRecognizer
         speechRecognizer = null
         if (old != null) {
@@ -305,7 +435,7 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun scheduleRecreateRecognizer(delayMs: Long) {
+    private fun scheduleRecreateRecognizer(delayMs: Long, rearmIfCommandMode: Boolean = false) {
         if (isRecreatingRecognizer) return
         isRecreatingRecognizer = true
         destroySpeechRecognizerOnMain()
@@ -313,15 +443,33 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             isRecreatingRecognizer = false
             if (instance === this) {
                 ensureSpeechRecognizerOnMain(forceRecreate = true)
+                if (rearmIfCommandMode && _commandModeActive.value && !stopRequested) {
+                    startListeningInternal()
+                }
             }
         }, delayMs)
+    }
+
+    private fun scheduleRearmListening(delayMs: Long = 220L) {
+        autoRearmListenRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            autoRearmListenRunnable = null
+            if (instance === this && _commandModeActive.value && !stopRequested && !isListeningActive) {
+                startListeningInternal()
+            }
+        }
+        autoRearmListenRunnable = r
+        mainHandler.postDelayed(r, delayMs)
     }
 
     private val serviceRecognitionListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
             speechStartMs = SystemClock.elapsedRealtime()
+            utteranceActionHandled.set(false)
+            lastHeardUtterance = ""
             isListeningActive = true
             _isAssistantListening.value = true
+            SelfHealEngine.updateEngineStatus(speechStatus = "LISTENING")
         }
 
         override fun onBeginningOfSpeech() {
@@ -334,45 +482,381 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
         override fun onEndOfSpeech() {
             isListeningActive = false
             _isAssistantListening.value = false
+            SelfHealEngine.updateEngineStatus(speechStatus = "READY")
         }
 
-        override fun onPartialResults(partialResults: Bundle?) = Unit
+        override fun onPartialResults(partialResults: Bundle?) {
+            val partial = partialResults
+                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                ?.firstOrNull()
+                ?.trim()
+                .orEmpty()
+            if (partial.isEmpty()) return
+            val elapsed = (SystemClock.elapsedRealtime() - speechStartMs).coerceAtLeast(0L)
+            val gridVis = gridOverlay?.isVisible == true
+            val instant = FastLocalCommandMatcher.matchInstantPartial(partial, gridVisible = gridVis)
+                ?: return
+            if (!utteranceActionHandled.compareAndSet(false, true)) return
+            lastHeardUtterance = partial
+            val pkg = foregroundExternalPackage()
+            Log.i("ElectronPerf", "partial_instant_match ms=$elapsed pkg=$pkg text=\"$partial\" match=$instant")
+            if (_commandModeActive.value && instant !is FastLocalCommandMatcher.LocalMatch.StopCommand) {
+                refreshCommandModeWindow()
+            }
+            executeInstantLocalMatch(
+                match = instant,
+                heardText = partial,
+                targetPkg = pkg,
+                speechElapsedMs = elapsed,
+                fromPartial = true
+            )
+        }
+
         override fun onEvent(eventType: Int, params: Bundle?) = Unit
 
         override fun onError(error: Int) {
             val elapsed = (SystemClock.elapsedRealtime() - speechStartMs).coerceAtLeast(0L)
+            callAudioPipe?.stop()
             isListeningActive = false
             _isAssistantListening.value = false
             val errLabel = speechErrorLabel(error)
-            Log.w("ElectronPerf", "service_speech_error code=$error ($errLabel) ms=$elapsed")
-            recordLog("Mic", "ERROR", "$errLabel (${elapsed}ms) — recreating")
+            val canRearm = _commandModeActive.value &&
+                (error == SpeechRecognizer.ERROR_NO_MATCH ||
+                    error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+            Log.w("ElectronPerf", "service_speech_error code=$error ($errLabel) ms=$elapsed rearm=$canRearm")
+            if (!canRearm) {
+                SelfHealEngine.updateEngineStatus(speechStatus = "REPAIRING")
+                recordLog("Mic", "ERROR", "$errLabel (${elapsed}ms) — recreating")
+                if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+                    error == SpeechRecognizer.ERROR_AUDIO ||
+                    error == SpeechRecognizer.ERROR_CLIENT
+                ) {
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastSpeechRepairMs >= 2_500L) {
+                        lastSpeechRepairMs = now
+                        SelfHealEngine.recordEngineRepair(
+                            applicationContext,
+                            "Speech",
+                            "Auto-reset after $errLabel"
+                        )
+                    }
+                }
+            } else {
+                SelfHealEngine.updateEngineStatus(speechStatus = "READY")
+            }
             val delayMs = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 350L else 180L
-            // Always recreate recognizer after error (no auto-restart listening!)
-            scheduleRecreateRecognizer(delayMs = delayMs)
+            scheduleRecreateRecognizer(delayMs = delayMs, rearmIfCommandMode = canRearm)
         }
 
         override fun onResults(results: Bundle?) {
             val elapsed = (SystemClock.elapsedRealtime() - speechStartMs).coerceAtLeast(0L)
+            callAudioPipe?.stop()
             isListeningActive = false
             _isAssistantListening.value = false
+            SelfHealEngine.updateEngineStatus(speechStatus = "READY")
+            if (utteranceActionHandled.get()) {
+                // Already executed cleanly on partial result — never double-fire!
+                if (_commandModeActive.value && !stopRequested) {
+                    scheduleRearmListening(delayMs = 260L)
+                }
+                return
+            }
             val heard = results
                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 ?.firstOrNull()
                 ?.trim()
                 .orEmpty()
-            if (heard.isNotEmpty()) {
-                Log.d("ElectronPerf", "speech_result ms=$elapsed text=\"$heard\"")
-                recordLog("Speech", "FINAL", "${elapsed}ms: ${heard.take(48)}")
-                floatingPanel?.setCommandText(heard)
-                executeAssistantCommandInternal(
-                    rawCommand = heard,
-                    speechElapsedMs = elapsed,
-                    speakReply = true,
-                    onComplete = null
-                )
-            } else {
+            if (heard.isEmpty()) {
                 recordLog("Speech", "EMPTY", "No speech heard (${elapsed}ms)")
+                if (_commandModeActive.value && !stopRequested) {
+                    scheduleRearmListening(delayMs = 260L)
+                }
+                return
             }
+            val pkg = foregroundExternalPackage()
+            val gridVis = gridOverlay?.isVisible == true
+            val engineNote = if (usingOnDeviceRecognizer) "on-device" else "standard"
+            Log.d("ElectronPerf", "speech_result engine=$engineNote ms=$elapsed pkg=$pkg text=\"$heard\"")
+
+            // 1. Voice feedback correction ("nahi ye galat tha" / "ye nahi <right command>")
+            val feedback = SelfHealEngine.parseVoiceCorrection(heard)
+            if (feedback != null) {
+                when (feedback) {
+                    is VoiceCorrectionFeedback.ReplaceWith -> {
+                        val prevWrong = awaitingVoiceCorrectionFor ?: lastExecutedCommand
+                        awaitingVoiceCorrectionFor = null
+                        if (prevWrong.isNotBlank()) {
+                            SelfHealEngine.savePhraseCorrection(applicationContext, prevWrong, feedback.correctedCommand)
+                        }
+                        speakOnService("Samajh gayi, yaad rakh liya. Ab ${feedback.correctedCommand} try kar rahi hoon.", flushQueue = true)
+                        recordProof(heard, pkg, "Learned Fix", "LEARNED", "\"$prevWrong\" → \"${feedback.correctedCommand}\"", elapsed, true)
+                        val corrected = feedback.correctedCommand
+                        val correctedExact = FastLocalCommandMatcher.matchExact(corrected, gridVisible = gridVis)
+                        if (correctedExact != null && isInstantHandledByService(correctedExact)) {
+                            executeInstantLocalMatch(correctedExact, corrected, pkg, elapsed, fromPartial = false)
+                        } else {
+                            executeAssistantCommandInternal(
+                                rawCommand = corrected,
+                                speechElapsedMs = elapsed,
+                                speakReply = true,
+                                targetPackageHint = pkg,
+                                onComplete = {
+                                    if (_commandModeActive.value && !stopRequested) {
+                                        scheduleRearmListening(delayMs = 450L)
+                                    }
+                                }
+                            )
+                        }
+                        return
+                    }
+                    VoiceCorrectionFeedback.UndoAndAsk -> {
+                        awaitingVoiceCorrectionFor = lastExecutedCommand.ifBlank { null }
+                        enterCommandModeInternal(20)
+                        speakOnService("Samajh gayi, galti note kar li. Sahi command boliye, main yaad rakh loongi.", flushQueue = true)
+                        recordProof(heard, pkg, "Feedback", "LEARNED", "Waiting for corrected command for \"${lastExecutedCommand}\"", elapsed, true)
+                        scheduleRearmListening(delayMs = 350L)
+                        return
+                    }
+                }
+            }
+
+            // 2. If user just said "nahi ye galat tha", save this utterance as the learned replacement!
+            val waitingWrong = awaitingVoiceCorrectionFor
+            var effectiveCmd = heard
+            var usedLearnedCorrection = false
+            if (waitingWrong != null) {
+                awaitingVoiceCorrectionFor = null
+                SelfHealEngine.savePhraseCorrection(applicationContext, waitingWrong, heard)
+                speakOnService("Shukriya, maine seekh liya.", flushQueue = true)
+                usedLearnedCorrection = true
+            } else {
+                val resolved = SelfHealEngine.resolvePhraseCorrection(applicationContext, heard)
+                if (resolved != null) {
+                    effectiveCmd = resolved
+                    usedLearnedCorrection = true
+                }
+            }
+
+            val exactMatch = FastLocalCommandMatcher.matchExact(effectiveCmd, gridVisible = gridVis)
+            if (exactMatch != null && isInstantHandledByService(exactMatch)) {
+                utteranceActionHandled.set(true)
+                if (exactMatch !is FastLocalCommandMatcher.LocalMatch.StopCommand &&
+                    exactMatch !is FastLocalCommandMatcher.LocalMatch.WakeCommandMode &&
+                    exactMatch !is FastLocalCommandMatcher.LocalMatch.GridHide
+                ) {
+                    lastExecutedCommand = heard
+                    lastExecutedPackage = pkg
+                }
+                if (_commandModeActive.value && exactMatch !is FastLocalCommandMatcher.LocalMatch.StopCommand) {
+                    refreshCommandModeWindow()
+                }
+                executeInstantLocalMatch(
+                    match = exactMatch,
+                    heardText = heard,
+                    targetPkg = pkg,
+                    speechElapsedMs = elapsed,
+                    fromPartial = false
+                )
+                if (_commandModeActive.value && !stopRequested && exactMatch !is FastLocalCommandMatcher.LocalMatch.StopCommand) {
+                    scheduleRearmListening(delayMs = 280L)
+                }
+                return
+            }
+
+            if (_commandModeActive.value) {
+                refreshCommandModeWindow()
+            }
+            recordProof(
+                heardText = heard,
+                targetPackage = pkg,
+                action = if (usedLearnedCorrection) "Learned Speech" else "Speech",
+                status = "FINAL",
+                detail = if (usedLearnedCorrection) "Mapped → \"$effectiveCmd\" (${elapsed}ms)" else "${elapsed}ms [$engineNote]",
+                durationMs = elapsed,
+                success = true
+            )
+            executeAssistantCommandInternal(
+                rawCommand = effectiveCmd,
+                speechElapsedMs = elapsed,
+                speakReply = true,
+                targetPackageHint = pkg,
+                onComplete = {
+                    if (_commandModeActive.value && !stopRequested) {
+                        scheduleRearmListening(delayMs = 450L)
+                    }
+                }
+            )
+        }
+    }
+
+    private fun isInstantHandledByService(match: FastLocalCommandMatcher.LocalMatch): Boolean = when (match) {
+        is FastLocalCommandMatcher.LocalMatch.StopCommand,
+        is FastLocalCommandMatcher.LocalMatch.WakeCommandMode,
+        is FastLocalCommandMatcher.LocalMatch.GridShow,
+        is FastLocalCommandMatcher.LocalMatch.GridHide,
+        is FastLocalCommandMatcher.LocalMatch.GridTapCell,
+        is FastLocalCommandMatcher.LocalMatch.ContinuousScroll,
+        is FastLocalCommandMatcher.LocalMatch.MediaAction,
+        is FastLocalCommandMatcher.LocalMatch.Scroll,
+        is FastLocalCommandMatcher.LocalMatch.Navigate,
+        is FastLocalCommandMatcher.LocalMatch.RingerMode,
+        is FastLocalCommandMatcher.LocalMatch.Brightness,
+        is FastLocalCommandMatcher.LocalMatch.ScreenTimeout -> true
+        is FastLocalCommandMatcher.LocalMatch.PowerAction -> match.kind == "lock"
+        else -> false
+    }
+
+    private fun executeInstantLocalMatch(
+        match: FastLocalCommandMatcher.LocalMatch,
+        heardText: String,
+        targetPkg: String,
+        speechElapsedMs: Long,
+        fromPartial: Boolean
+    ) {
+        val startMs = SystemClock.elapsedRealtime()
+        when (match) {
+            is FastLocalCommandMatcher.LocalMatch.StopCommand -> {
+                stopContinuousScrollInternal()
+                hideGridOverlayInternal()
+                exitCommandModeInternal()
+                stopAllActions()
+                val elapsed = SystemClock.elapsedRealtime() - startMs
+                _lastTiming.value = CommandTimingSnapshot(
+                    speechMs = speechElapsedMs, aiMs = 0L, actionMs = elapsed,
+                    totalMs = speechElapsedMs + elapsed, source = "LOCAL", summary = "Stopped"
+                )
+                recordProof(heardText, targetPkg, "Stop", "STOPPED", "Halted actions, scroll & command mode", elapsed, true)
+            }
+            is FastLocalCommandMatcher.LocalMatch.WakeCommandMode -> {
+                enterCommandModeInternal(30)
+                val elapsed = SystemClock.elapsedRealtime() - startMs
+                _lastTiming.value = CommandTimingSnapshot(
+                    speechMs = speechElapsedMs, aiMs = 0L, actionMs = elapsed,
+                    totalMs = speechElapsedMs + elapsed, source = "LOCAL", summary = "Command mode 30s"
+                )
+                recordProof(heardText, targetPkg, "Wake", "ON", "Command mode active for 30s", elapsed, true)
+                if (fromPartial) {
+                    scheduleRearmListening(delayMs = 280L)
+                }
+            }
+            is FastLocalCommandMatcher.LocalMatch.GridShow -> {
+                val ok = showGridOverlayInternal()
+                val elapsed = SystemClock.elapsedRealtime() - startMs
+                _lastTiming.value = CommandTimingSnapshot(
+                    speechMs = speechElapsedMs, aiMs = 0L, actionMs = elapsed,
+                    totalMs = speechElapsedMs + elapsed, source = "LOCAL", summary = if (ok) "Grid 1-24 shown" else "Grid failed",
+                    isError = !ok
+                )
+                recordProof(heardText, targetPkg, "Grid", if (ok) "GRID" else "FAILED", "4x6 numbered grid (1-24)", elapsed, ok)
+            }
+            is FastLocalCommandMatcher.LocalMatch.GridHide -> {
+                hideGridOverlayInternal()
+                val elapsed = SystemClock.elapsedRealtime() - startMs
+                recordProof(heardText, targetPkg, "Grid", "OFF", "Grid hidden", elapsed, true)
+            }
+            is FastLocalCommandMatcher.LocalMatch.GridTapCell -> {
+                serviceScope.launch {
+                    val (ok, detail) = tapGridCellInternal(match.number, heardText, targetPkg, speechElapsedMs)
+                    if (!ok) {
+                        recordProof(heardText, targetPkg, "Grid #${match.number}", "FAILED", detail, SystemClock.elapsedRealtime() - startMs, false)
+                    }
+                }
+            }
+            is FastLocalCommandMatcher.LocalMatch.ContinuousScroll -> {
+                startContinuousScrollInternal(match.direction, heardText, targetPkg)
+                val elapsed = SystemClock.elapsedRealtime() - startMs
+                _lastTiming.value = CommandTimingSnapshot(
+                    speechMs = speechElapsedMs, aiMs = 0L, actionMs = elapsed,
+                    totalMs = speechElapsedMs + elapsed, source = "LOCAL", summary = "Auto-scroll ${match.direction} (say ruko)"
+                )
+            }
+            is FastLocalCommandMatcher.LocalMatch.MediaAction -> {
+                val (ok, detail) = dispatchMediaKeyInternal(match.action)
+                val elapsed = SystemClock.elapsedRealtime() - startMs
+                _lastTiming.value = CommandTimingSnapshot(
+                    speechMs = speechElapsedMs, aiMs = 0L, actionMs = elapsed,
+                    totalMs = speechElapsedMs + elapsed, source = "LOCAL", summary = detail, isError = !ok
+                )
+                recordProof(heardText, targetPkg, "Media ${match.action}", if (ok) "MEDIA" else "FAILED", detail, elapsed, ok)
+            }
+            is FastLocalCommandMatcher.LocalMatch.Navigate -> {
+                stopRequested = false
+                serviceScope.launch {
+                    val (ok, detail) = performNavigation(match.action)
+                    val elapsed = SystemClock.elapsedRealtime() - startMs
+                    _lastTiming.value = CommandTimingSnapshot(
+                        speechMs = speechElapsedMs, aiMs = 0L, actionMs = elapsed,
+                        totalMs = speechElapsedMs + elapsed, source = "LOCAL", summary = detail, isError = !ok
+                    )
+                    recordProof(heardText, targetPkg, "Navigate", if (ok) "OK" else "FAILED", detail, elapsed, ok)
+                }
+            }
+            is FastLocalCommandMatcher.LocalMatch.Scroll -> {
+                stopContinuousScrollInternal()
+                stopRequested = false
+                serviceScope.launch {
+                    val (ok, detail) = scroll(match.direction, repeatCount = match.count, amount = match.amount)
+                    val elapsed = SystemClock.elapsedRealtime() - startMs
+                    _lastTiming.value = CommandTimingSnapshot(
+                        speechMs = speechElapsedMs, aiMs = 0L, actionMs = elapsed,
+                        totalMs = speechElapsedMs + elapsed, source = "LOCAL", summary = detail, isError = !ok
+                    )
+                    recordProof(heardText, targetPkg, "Scroll ${match.direction}", if (ok) "OK" else "FAILED", detail, elapsed, ok)
+                }
+            }
+            is FastLocalCommandMatcher.LocalMatch.RingerMode -> {
+                val (ok, detail) = SystemControlEngine.setRingerOrDndMode(applicationContext, match.mode)
+                val elapsed = SystemClock.elapsedRealtime() - startMs
+                _lastTiming.value = CommandTimingSnapshot(
+                    speechMs = speechElapsedMs, aiMs = 0L, actionMs = elapsed,
+                    totalMs = speechElapsedMs + elapsed, source = "LOCAL", summary = detail, isError = !ok
+                )
+                if (!ok) {
+                    Toast.makeText(applicationContext, detail, Toast.LENGTH_LONG).show()
+                }
+            }
+            is FastLocalCommandMatcher.LocalMatch.Brightness -> {
+                val (ok, detail) = if (match.percent != null) {
+                    SystemControlEngine.setBrightnessPercent(applicationContext, match.percent)
+                } else {
+                    SystemControlEngine.adjustBrightness(applicationContext, match.delta ?: 20)
+                }
+                val elapsed = SystemClock.elapsedRealtime() - startMs
+                _lastTiming.value = CommandTimingSnapshot(
+                    speechMs = speechElapsedMs, aiMs = 0L, actionMs = elapsed,
+                    totalMs = speechElapsedMs + elapsed, source = "LOCAL", summary = detail, isError = !ok
+                )
+                if (!ok) {
+                    Toast.makeText(applicationContext, detail, Toast.LENGTH_LONG).show()
+                }
+            }
+            is FastLocalCommandMatcher.LocalMatch.ScreenTimeout -> {
+                val (ok, detail) = SystemControlEngine.setScreenTimeoutSeconds(applicationContext, match.seconds)
+                val elapsed = SystemClock.elapsedRealtime() - startMs
+                _lastTiming.value = CommandTimingSnapshot(
+                    speechMs = speechElapsedMs, aiMs = 0L, actionMs = elapsed,
+                    totalMs = speechElapsedMs + elapsed, source = "LOCAL", summary = detail, isError = !ok
+                )
+                if (!ok) {
+                    Toast.makeText(applicationContext, detail, Toast.LENGTH_LONG).show()
+                }
+            }
+            is FastLocalCommandMatcher.LocalMatch.PowerAction -> {
+                if (match.kind == "lock") {
+                    serviceScope.launch {
+                        val (ok, detail) = SystemControlEngine.lockScreenNow(applicationContext)
+                        val elapsed = SystemClock.elapsedRealtime() - startMs
+                        _lastTiming.value = CommandTimingSnapshot(
+                            speechMs = speechElapsedMs, aiMs = 0L, actionMs = elapsed,
+                            totalMs = speechElapsedMs + elapsed, source = "LOCAL", summary = detail, isError = !ok
+                        )
+                        if (!ok) {
+                            Toast.makeText(applicationContext, detail, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+            else -> Unit
         }
     }
 
@@ -395,12 +879,21 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             return
         }
         if (isListeningActive) {
+            callAudioPipe?.stop()
             try {
                 speechRecognizer?.stopListening()
             } catch (_: Exception) {
             }
             isListeningActive = false
             _isAssistantListening.value = false
+            return
+        }
+        startListeningInternal()
+    }
+
+    private fun startListeningInternal() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { startListeningInternal() }
             return
         }
         val hasMic = ContextCompat.checkSelfPermission(
@@ -411,7 +904,13 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             recordLog("Mic", "BLOCKED", "Grant Microphone permission in Electron AI")
             return
         }
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+        val onDeviceOk = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            try {
+                SpeechRecognizer.isOnDeviceRecognitionAvailable(this)
+            } catch (_: Exception) {
+                false
+            }
+        if (!onDeviceOk && !SpeechRecognizer.isRecognitionAvailable(this)) {
             recordLog("Mic", "FAILED", "Speech recognition unavailable on device")
             return
         }
@@ -426,21 +925,59 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             return
         }
         try {
+            utteranceActionHandled.set(false)
+            lastHeardUtterance = ""
             speechStartMs = SystemClock.elapsedRealtime()
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "en-IN")
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 800L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 600L)
             }
+
+            // Detect phone/VoIP call mode and pipe VOICE_RECOGNITION AudioRecord into EXTRA_AUDIO_SOURCE (API 33+)
+            val inCall = CallModeAudioPipe.isInCallMode(this)
+            if (inCall) {
+                val pipe = callAudioPipe ?: CallModeAudioPipe(this).also { callAudioPipe = it }
+                when (val result = pipe.startPipeIntoIntent()) {
+                    is CallModeAudioPipe.PrepareResult.Ready -> {
+                        result.applyToIntent(intent)
+                        recordProof(
+                            heardText = "",
+                            targetPackage = foregroundExternalPackage(),
+                            action = "Call Audio",
+                            status = "CALL_PIPE",
+                            detail = "Streaming VOICE_RECOGNITION -> EXTRA_AUDIO_SOURCE",
+                            durationMs = 0L,
+                            success = true
+                        )
+                    }
+                    is CallModeAudioPipe.PrepareResult.Unsupported -> {
+                        Log.w("ElectronProof", "call_mode_pipe_unsupported: ${result.reason}")
+                        recordProof(
+                            heardText = "",
+                            targetPackage = foregroundExternalPackage(),
+                            action = "Call Audio",
+                            status = "UNSUPPORTED",
+                            detail = result.reason,
+                            durationMs = 0L,
+                            success = false
+                        )
+                        Toast.makeText(applicationContext, result.reason, Toast.LENGTH_LONG).show()
+                        speakOnService(result.reason, flushQueue = true)
+                    }
+                }
+            }
+
             isListeningActive = true
             _isAssistantListening.value = true
             recognizer.startListening(intent)
         } catch (e: Exception) {
+            callAudioPipe?.stop()
             Log.e("ElectronPerf", "start_listening_error msg=${e.localizedMessage}", e)
             recordLog("Mic", "ERROR", "${e.localizedMessage ?: "startListening failed"} — recreating")
             scheduleRecreateRecognizer(delayMs = 250L)
@@ -451,26 +988,104 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
         rawCommand: String,
         speechElapsedMs: Long?,
         speakReply: Boolean,
+        targetPackageHint: String? = null,
         onComplete: ((DeviceAgentRunResult) -> Unit)?
     ) {
         val clean = rawCommand.trim()
         if (clean.isEmpty()) return
+        val pkg = targetPackageHint?.takeIf { it.isNotBlank() } ?: foregroundExternalPackage()
+        lastExecutedCommand = clean
+        lastExecutedPackage = pkg
+        val cmdStart = SystemClock.elapsedRealtime()
         stopSpeechOnService()
         activeCommandJob?.cancel()
         activeCommandJob = serviceScope.launch {
-            val result = GeminiDeviceAgent.runCommand(
-                context = applicationContext,
-                userCommand = clean,
-                speechElapsedMs = speechElapsedMs,
-                onSpeakSentence = if (speakReply) {
-                    { sentence, flushQueue -> speakOnService(sentence, flushQueue = flushQueue) }
-                } else {
-                    null
+            val maxAttempts = 1 + SelfHealEngine.MAX_AUTO_RETRIES
+            var attempt = 1
+            var lastFailureContext: String? = null
+            var lastCategory = "GENERAL_FAILURE"
+            var result: DeviceAgentRunResult
+
+            while (true) {
+                result = GeminiDeviceAgent.runCommand(
+                    context = applicationContext,
+                    userCommand = clean,
+                    isRetryReplan = attempt > 1,
+                    failedContext = lastFailureContext,
+                    speechElapsedMs = if (attempt == 1) speechElapsedMs else null,
+                    onSpeakSentence = if (speakReply) {
+                        { sentence, flushQueue -> speakOnService(sentence, flushQueue = flushQueue) }
+                    } else {
+                        null
+                    }
+                )
+
+                val awaitingUserChoice = _pendingConfirmation.value != null ||
+                    InstalledAppCache.pendingDisambiguation.value != null
+                val failed = result.errorMessage != null && !result.stoppedByUser && !awaitingUserChoice
+                if (!failed) {
+                    if (attempt > 1 && !result.stoppedByUser && !awaitingUserChoice) {
+                        SelfHealEngine.recordAutoFixed(
+                            context = applicationContext,
+                            command = clean,
+                            targetPackage = pkg,
+                            category = lastCategory,
+                            attemptsUsed = attempt,
+                            strategyUsed = "replan_attempt_$attempt",
+                            detail = "Auto-fixed on attempt $attempt/$maxAttempts: ${result.finalMessage}"
+                        )
+                        if (speakReply && !result.usedStreamingQa) {
+                            speakOnService("Fix ho gaya. ${result.finalMessage}", flushQueue = true)
+                        }
+                    }
+                    break
                 }
-            )
+
+                val cls = SelfHealEngine.classifyFailure(result.errorMessage.orEmpty())
+                lastCategory = cls.category
+                if (!cls.isRetryable || attempt >= maxAttempts || stopRequested) {
+                    SelfHealEngine.recordError(
+                        context = applicationContext,
+                        command = clean,
+                        targetPackage = pkg,
+                        rawDetail = result.errorMessage.orEmpty(),
+                        attemptsUsed = attempt
+                    )
+                    if (speakReply && !result.stoppedByUser) {
+                        val hintLine = if (attempt > 1) {
+                            "3 try ke baad bhi nahi hua. ${cls.spokenHint}"
+                        } else {
+                            cls.spokenHint
+                        }
+                        speakOnService(hintLine, flushQueue = true)
+                    }
+                    break
+                }
+
+                if (speakReply) {
+                    speakOnService(cls.spokenHint, flushQueue = true)
+                }
+                lastFailureContext = "Attempt $attempt failed (${cls.category}): ${result.errorMessage}. Try an alternate safe method."
+                attempt++
+                delay(250L)
+            }
+
             _lastTiming.value = result.timing
             _lastAssistantReply.value = result.finalMessage
-            if (speakReply && !result.usedStreamingQa && !result.stoppedByUser && result.finalMessage.isNotBlank()) {
+            val elapsed = SystemClock.elapsedRealtime() - cmdStart
+            val ok = result.errorMessage == null && !result.stoppedByUser
+            recordProof(
+                heardText = clean,
+                targetPackage = pkg,
+                action = if (attempt > 1 && ok) "Auto-Fixed ($attempt×)" else if (result.usedAi) "AI Command" else "Local Cmd",
+                status = if (ok) "OK" else if (result.stoppedByUser) "STOPPED" else "FAILED",
+                detail = result.finalMessage,
+                durationMs = elapsed,
+                success = ok
+            )
+            if (speakReply && !result.usedStreamingQa && !result.stoppedByUser && result.errorMessage == null &&
+                attempt == 1 && result.finalMessage.isNotBlank()
+            ) {
                 speakOnService(result.finalMessage, flushQueue = true)
             }
             onComplete?.invoke(result)
@@ -497,9 +1112,15 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
         stopRequested = true
         _stopVersion.value = _stopVersion.value + 1L
         _pendingConfirmation.value = null
+        stopContinuousScrollInternal()
+        hideGridOverlayInternal()
+        exitCommandModeInternal()
         activeCommandJob?.cancel()
         activeCommandJob = null
+        callAudioPipe?.stop()
         stopSpeechOnService()
+        autoRearmListenRunnable?.let { mainHandler.removeCallbacks(it) }
+        autoRearmListenRunnable = null
         if (Looper.myLooper() == Looper.getMainLooper()) {
             try {
                 speechRecognizer?.cancel()
@@ -518,6 +1139,123 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             }
         }
         GeminiDeviceAgent.stop()
+    }
+
+    private fun enterCommandModeInternal(durationSeconds: Int = 30) {
+        commandModeEndElapsedMs = SystemClock.elapsedRealtime() + durationSeconds * 1000L
+        _commandModeActive.value = true
+        _commandModeSecondsLeft.value = durationSeconds
+        commandModeJob?.cancel()
+        commandModeJob = serviceScope.launch {
+            while (_commandModeActive.value && !stopRequested) {
+                val remMs = commandModeEndElapsedMs - SystemClock.elapsedRealtime()
+                if (remMs <= 0L) break
+                _commandModeSecondsLeft.value = ((remMs + 999L) / 1000L).toInt().coerceAtLeast(1)
+                delay(250L)
+            }
+            exitCommandModeInternal()
+        }
+    }
+
+    private fun refreshCommandModeWindow(durationSeconds: Int = 30) {
+        if (!_commandModeActive.value) return
+        commandModeEndElapsedMs = SystemClock.elapsedRealtime() + durationSeconds * 1000L
+        _commandModeSecondsLeft.value = durationSeconds
+    }
+
+    private fun exitCommandModeInternal() {
+        commandModeJob?.cancel()
+        commandModeJob = null
+        commandModeEndElapsedMs = 0L
+        autoRearmListenRunnable?.let { mainHandler.removeCallbacks(it) }
+        autoRearmListenRunnable = null
+        _commandModeActive.value = false
+        _commandModeSecondsLeft.value = 0
+    }
+
+    private fun showGridOverlayInternal(): Boolean {
+        val ok = gridOverlay?.show() == true
+        _isGridVisible.value = ok
+        return ok
+    }
+
+    private fun hideGridOverlayInternal() {
+        gridOverlay?.hide()
+        _isGridVisible.value = false
+    }
+
+    private suspend fun tapGridCellInternal(
+        number: Int,
+        heardText: String,
+        targetPkg: String,
+        speechElapsedMs: Long
+    ): Pair<Boolean, String> = withContext(Dispatchers.Main) {
+        val startMs = SystemClock.elapsedRealtime()
+        val overlay = gridOverlay ?: return@withContext false to "Grid overlay unavailable."
+        val (w, h) = getRealScreenSize()
+        val center = overlay.getCellCenter(number, w, h)
+            ?: return@withContext false to "Grid number $number is out of range (1..${overlay.cellCount})."
+        hideGridOverlayInternal()
+        delay(60L)
+        floatingPanel?.setTouchPassThrough(true)
+        val ok = try {
+            dispatchTapGesture(center.first, center.second)
+        } finally {
+            floatingPanel?.setTouchPassThrough(false)
+        }
+        val elapsed = SystemClock.elapsedRealtime() - startMs
+        val detail = if (ok) "Tapped grid #$number at (${center.first.toInt()}, ${center.second.toInt()})" else "Grid #$number tap cancelled"
+        _lastTiming.value = CommandTimingSnapshot(
+            speechMs = speechElapsedMs, aiMs = 0L, actionMs = elapsed,
+            totalMs = speechElapsedMs + elapsed, source = "LOCAL", summary = detail, isError = !ok
+        )
+        recordProof(heardText, targetPkg, "Grid #$number", if (ok) "GRID" else "FAILED", detail, elapsed, ok)
+        ok to detail
+    }
+
+    private fun dispatchMediaKeyInternal(action: String): Pair<Boolean, String> {
+        val keyCode = when (action.trim().lowercase()) {
+            "pause" -> KeyEvent.KEYCODE_MEDIA_PAUSE
+            "next" -> KeyEvent.KEYCODE_MEDIA_NEXT
+            "previous", "prev" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+            else -> KeyEvent.KEYCODE_MEDIA_PLAY
+        }
+        return try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                ?: return false to "AudioManager unavailable."
+            val now = SystemClock.uptimeMillis()
+            val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0)
+            val up = KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0)
+            am.dispatchMediaKeyEvent(down)
+            am.dispatchMediaKeyEvent(up)
+            true to "Media key: $action"
+        } catch (e: Exception) {
+            false to "Media key failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
+        }
+    }
+
+    private fun startContinuousScrollInternal(direction: String, heardText: String, targetPkg: String) {
+        stopContinuousScrollInternal()
+        stopRequested = false
+        val dir = if (direction.contains("up", ignoreCase = true)) "up" else "down"
+        _isContinuousScrolling.value = true
+        recordProof(heardText, targetPkg, "Auto Scroll $dir", "AUTO", "Repeating 150ms swipes (800ms pause) until 'ruko'", 0L, true)
+        continuousScrollJob = serviceScope.launch {
+            var count = 0
+            while (!stopRequested && _isContinuousScrolling.value) {
+                val (ok, _) = scroll(dir, repeatCount = 1, amount = "normal")
+                if (ok) count++
+                delay(800L)
+            }
+            _isContinuousScrolling.value = false
+            recordProof(heardText, foregroundExternalPackage(), "Auto Scroll $dir", "STOPPED", "Stopped after $count swipe(s)", 0L, true)
+        }
+    }
+
+    private fun stopContinuousScrollInternal() {
+        _isContinuousScrolling.value = false
+        continuousScrollJob?.cancel()
+        continuousScrollJob = null
     }
 
     private fun getRealScreenSize(): Pair<Float, Float> {
@@ -583,6 +1321,76 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
         private val _lastAssistantReply = MutableStateFlow("")
         val lastAssistantReply: StateFlow<String> = _lastAssistantReply.asStateFlow()
 
+        private val _commandModeActive = MutableStateFlow(false)
+        val commandModeActive: StateFlow<Boolean> = _commandModeActive.asStateFlow()
+
+        private val _commandModeSecondsLeft = MutableStateFlow(0)
+        val commandModeSecondsLeft: StateFlow<Int> = _commandModeSecondsLeft.asStateFlow()
+
+        private val _isContinuousScrolling = MutableStateFlow(false)
+        val isContinuousScrolling: StateFlow<Boolean> = _isContinuousScrolling.asStateFlow()
+
+        private val _isGridVisible = MutableStateFlow(false)
+        val isGridVisible: StateFlow<Boolean> = _isGridVisible.asStateFlow()
+
+        fun foregroundExternalPackage(): String {
+            val svc = instance ?: return ""
+            val fromA11y = svc.collectActiveRoots().firstOrNull()?.packageName?.toString().orEmpty()
+            if (fromA11y.isNotBlank()) return fromA11y
+            return SystemControlEngine.getForegroundAppPackage(svc.applicationContext)
+        }
+
+        fun toggleGridOverlay(): Boolean {
+            val svc = instance ?: return false
+            return if (svc.gridOverlay?.isVisible == true) {
+                svc.hideGridOverlayInternal()
+                false
+            } else {
+                val ok = svc.showGridOverlayInternal()
+                if (ok) {
+                    recordProof("Grid button", foregroundExternalPackage(), "Grid", "GRID", "4x6 numbered grid (1-24)", 0L, true)
+                }
+                ok
+            }
+        }
+
+        fun showNumberedGrid(): Boolean {
+            val svc = instance ?: return false
+            val ok = svc.showGridOverlayInternal()
+            recordProof("", foregroundExternalPackage(), "Grid", if (ok) "GRID" else "FAILED", "4x6 numbered grid (1-24)", 0L, ok)
+            return ok
+        }
+
+        fun hideNumberedGrid() {
+            instance?.hideGridOverlayInternal()
+        }
+
+        fun dispatchMediaKey(action: String): Pair<Boolean, String> {
+            val svc = instance ?: return false to "Accessibility service is OFF."
+            val start = SystemClock.elapsedRealtime()
+            val res = svc.dispatchMediaKeyInternal(action)
+            recordProof(action, foregroundExternalPackage(), "Media $action", if (res.first) "MEDIA" else "FAILED", res.second, SystemClock.elapsedRealtime() - start, res.first)
+            return res
+        }
+
+        fun startContinuousScroll(direction: String = "down"): Boolean {
+            val svc = instance ?: return false
+            svc.startContinuousScrollInternal(direction, "auto scroll $direction", foregroundExternalPackage())
+            return true
+        }
+
+        fun stopContinuousScroll() {
+            instance?.stopContinuousScrollInternal()
+        }
+
+        fun enterCommandMode(seconds: Int = 30) {
+            instance?.enterCommandModeInternal(seconds)
+        }
+
+        fun exitCommandMode() {
+            instance?.exitCommandModeInternal()
+        }
+
         fun toggleAssistantMic() {
             val service = instance
             if (service == null) {
@@ -638,6 +1446,12 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                 _isAssistantSpeaking.value = false
                 GeminiDeviceAgent.stop()
             }
+        }
+
+        fun repairAssistantEngines(): Boolean {
+            val svc = instance ?: return false
+            svc.repairEnginesOnMain("Manual repair requested")
+            return true
         }
 
         fun currentScreenVersion(): Long = _screenChangeVersion.value
@@ -717,6 +1531,35 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             _actionLog.value = (listOf(entry) + _actionLog.value).take(60)
         }
 
+        fun recordProof(
+            heardText: String,
+            targetPackage: String,
+            action: String,
+            status: String,
+            detail: String,
+            durationMs: Long,
+            success: Boolean
+        ) {
+            val cleanHeard = heardText.trim().take(60)
+            val cleanPkg = targetPackage.trim().take(64)
+            val entry = AccessibilityLogEntry(
+                id = idCounter.getAndIncrement(),
+                timestamp = timeFormatter.format(Date()),
+                action = action.take(40),
+                status = status.uppercase(Locale.getDefault()),
+                detail = detail.take(140),
+                heardText = cleanHeard,
+                targetPackage = cleanPkg,
+                durationMs = durationMs.coerceAtLeast(0L),
+                success = success
+            )
+            _actionLog.value = (listOf(entry) + _actionLog.value).take(60)
+            Log.i(
+                "ElectronProof",
+                "heard=\"$cleanHeard\" pkg=\"$cleanPkg\" action=\"$action\" status=${entry.status} ok=$success ms=${entry.durationMs} detail=\"$detail\""
+            )
+        }
+
         fun clearActionLog() {
             _actionLog.value = emptyList()
         }
@@ -734,6 +1577,9 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             stopRequested = true
             _stopVersion.value = _stopVersion.value + 1L
             _pendingConfirmation.value = null
+            instance?.stopContinuousScrollInternal()
+            instance?.hideGridOverlayInternal()
+            instance?.exitCommandModeInternal()
             instance?.stopSpeechOnService()
             instance?.activeCommandJob?.cancel()
             instance?.activeCommandJob = null
@@ -1077,16 +1923,38 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                 return@withContext false to "Confirmation required before tapping \"$query\"."
             }
 
+            val tapStart = SystemClock.elapsedRealtime()
             val roots = service.collectActiveRoots()
-            val matchedNode = roots.firstNotNullOfOrNull { root ->
+            val targetPkg = roots.firstOrNull()?.packageName?.toString().orEmpty()
+            var matchedNode = roots.firstNotNullOfOrNull { root ->
                 findBestMatchingNode(root, query.lowercase())
-            } ?: run {
-                recordLog("Tap \"$query\"", "FAILED", "Not found on current screen")
+            }
+            var revealedVideoControls = false
+            // If a video/media control isn't currently visible, tap screen center once to reveal hidden controls and retry!
+            if (matchedNode == null && isVideoControlQuery(query)) {
+                val (w, h) = service.getRealScreenSize()
+                service.floatingPanel?.setTouchPassThrough(true)
+                try {
+                    service.dispatchTapGesture(w * 0.50f, h * 0.36f)
+                } finally {
+                    service.floatingPanel?.setTouchPassThrough(false)
+                }
+                delay(300L)
+                revealedVideoControls = true
+                val retryRoots = service.collectActiveRoots()
+                matchedNode = retryRoots.firstNotNullOfOrNull { root ->
+                    findBestMatchingNode(root, query.lowercase())
+                }
+            }
+            if (matchedNode == null) {
+                val elapsed = SystemClock.elapsedRealtime() - tapStart
+                recordProof(query, targetPkg, "Tap", "FAILED", "Not found on external screen", elapsed, false)
                 return@withContext false to "Could not find \"$query\" on the current screen."
             }
 
             if (isSensitiveNode(matchedNode)) {
-                recordLog("Tap \"$query\"", "BLOCKED", "Password/OTP/PIN field protected")
+                val elapsed = SystemClock.elapsedRealtime() - tapStart
+                recordProof(query, targetPkg, "Tap", "BLOCKED", "Password/OTP/PIN field protected", elapsed, false)
                 return@withContext false to "Blocked for security: password/OTP fields cannot be auto-tapped."
             }
 
@@ -1105,33 +1973,76 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                 return@withContext false to "Confirmation required before tapping \"$matchedLabel\"."
             }
 
-            // 1. Try native accessibility click on node or clickable ancestor
-            var clickable: AccessibilityNodeInfo? = matchedNode
-            var depth = 0
-            while (clickable != null && depth < 5) {
-                if (clickable.isClickable && clickable.isEnabled) {
-                    if (clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                        recordLog("Tap", "OK", "Tapped \"$query\"")
-                        return@withContext true to "Tapped \"$query\""
-                    }
-                    break
-                }
-                clickable = clickable.parent
-                depth++
-            }
-
-            // 2. Fallback: real touch gesture at exact visible screen bounds
+            // Adaptive per-app tap ordering: remember what worked best on this app
+            val revealNote = if (revealedVideoControls) " (after reveal tap)" else ""
+            val preferredTap = SelfHealEngine.preferredTapMethod(service, targetPkg)
             val bounds = Rect()
             matchedNode.getBoundsInScreen(bounds)
-            if (!bounds.isEmpty && bounds.centerX() > 0 && bounds.centerY() > 0) {
-                val ok = service.dispatchTapGesture(bounds.centerX().toFloat(), bounds.centerY().toFloat())
-                if (ok) {
-                    recordLog("Tap", "OK", "Touched \"$query\" at (${bounds.centerX()}, ${bounds.centerY()})")
-                    return@withContext true to "Touched \"$query\" at (${bounds.centerX()}, ${bounds.centerY()})"
+
+            suspend fun tryBoundsTap(): Boolean {
+                if (!bounds.isEmpty && bounds.centerX() > 0 && bounds.centerY() > 0) {
+                    val ok = service.dispatchTapGesture(bounds.centerX().toFloat(), bounds.centerY().toFloat())
+                    if (ok) {
+                        val elapsed = SystemClock.elapsedRealtime() - tapStart
+                        val method = if (revealedVideoControls) "reveal_then_tap" else "bounds_tap"
+                        SelfHealEngine.recordTapSuccess(service, targetPkg, method)
+                        val msg = "Touched \"$query\" at (${bounds.centerX()}, ${bounds.centerY()})$revealNote"
+                        recordProof(query, targetPkg, "Tap", "OK", msg, elapsed, true)
+                        return true
+                    }
+                }
+                return false
+            }
+
+            fun tryNodeClick(): Boolean {
+                var clickable: AccessibilityNodeInfo? = matchedNode
+                var depth = 0
+                while (clickable != null && depth < 5) {
+                    if (clickable.isClickable && clickable.isEnabled) {
+                        if (clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                            val elapsed = SystemClock.elapsedRealtime() - tapStart
+                            val method = if (revealedVideoControls) "reveal_then_tap" else "node_click"
+                            SelfHealEngine.recordTapSuccess(service, targetPkg, method)
+                            val msg = "Tapped \"$query\"$revealNote"
+                            recordProof(query, targetPkg, "Tap", "OK", msg, elapsed, true)
+                            return true
+                        }
+                        break
+                    }
+                    clickable = clickable.parent
+                    depth++
+                }
+                return false
+            }
+
+            if (preferredTap == "bounds_tap") {
+                if (tryBoundsTap()) {
+                    return@withContext true to "Touched \"$query\" at (${bounds.centerX()}, ${bounds.centerY()})$revealNote"
+                }
+                if (tryNodeClick()) {
+                    return@withContext true to "Tapped \"$query\"$revealNote"
+                }
+            } else {
+                if (tryNodeClick()) {
+                    return@withContext true to "Tapped \"$query\"$revealNote"
+                }
+                if (tryBoundsTap()) {
+                    return@withContext true to "Touched \"$query\" at (${bounds.centerX()}, ${bounds.centerY()})$revealNote"
                 }
             }
-            recordLog("Tap", "FAILED", "Found \"$query\" but tap failed")
+            val elapsed = SystemClock.elapsedRealtime() - tapStart
+            recordProof(query, targetPkg, "Tap", "FAILED", "Found \"$query\" but tap failed", elapsed, false)
             false to "Found \"$query\" but could not perform tap."
+        }
+
+        private fun isVideoControlQuery(raw: String): Boolean {
+            val l = raw.trim().lowercase()
+            val hints = listOf(
+                "play", "pause", "next", "prev", "previous", "skip", "mute", "unmute",
+                "fullscreen", "full screen", "caption", "subtitle", "cc", "forward", "rewind",
+                "like", "dislike", "share", "comment", "settings", "quality", "volume"
+            )
+            return hints.any { l.contains(it) }
         }
 
         /**
@@ -1206,6 +2117,8 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             }
 
             // Temporarily make overlay untouchable / collapsed and settle so it never intercepts the swipe
+            val targetPkg = foregroundExternalPackage()
+            val preferNodeScroll = SelfHealEngine.preferredScrollMethod(service, targetPkg) == "node"
             service.floatingPanel?.setTouchPassThrough(true)
             delay(60L)
             stopRequested = false
@@ -1223,32 +2136,52 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                         recordLog("Scroll $label", "STOPPED", "Stopped after $completed step(s)")
                         return@withContext false to "Scroll stopped by user."
                     }
-                    val beforeScrollVer = _scrollEventVersion.value
-                    var stepOk = service.dispatchSwipeGesture(
-                        startX = vector.startX,
-                        startY = vector.startY,
-                        endX = vector.endX,
-                        endY = vector.endY,
-                        durationMs = 300L
-                    )
-                    Log.i(
-                        "ElectronPerf",
-                        "gesture_scroll dir=$label step=${step + 1}/$count small=$isSmall ok=$stepOk " +
-                            "(${vector.startX.toInt()},${vector.startY.toInt()})->(${vector.endX.toInt()},${vector.endY.toInt()})"
-                    )
-                    // Verify strictly against TYPE_VIEW_SCROLLED so clock ticks / video frames don't fake success
-                    val scrolled = if (stepOk) {
-                        awaitScrollEvent(afterScrollVersion = beforeScrollVer, timeoutMs = 300L)
-                    } else {
-                        false
-                    }
-                    // Fallback to native Accessibility node scroll if gesture failed OR view didn't scroll
-                    if (!stepOk || !scrolled) {
+                    var stepOk = false
+                    if (preferNodeScroll) {
                         val node = service.findBestScrollableNode(isVertical, scrollNodeAction, w.toInt(), h.toInt())
                         if (node != null && node.performAction(scrollNodeAction)) {
                             stepOk = true
                             usedNodeFallback = true
-                            Log.i("ElectronPerf", "node_scroll_fallback dir=$label step=${step + 1}/$count ok=true")
+                            Log.i("ElectronPerf", "adaptive_node_scroll_first dir=$label step=${step + 1}/$count ok=true")
+                        }
+                        if (!stepOk) {
+                            stepOk = service.dispatchSwipeGesture(
+                                startX = vector.startX,
+                                startY = vector.startY,
+                                endX = vector.endX,
+                                endY = vector.endY,
+                                durationMs = 150L
+                            )
+                            if (stepOk) usedNodeFallback = false
+                        }
+                    } else {
+                        val beforeScrollVer = _scrollEventVersion.value
+                        stepOk = service.dispatchSwipeGesture(
+                            startX = vector.startX,
+                            startY = vector.startY,
+                            endX = vector.endX,
+                            endY = vector.endY,
+                            durationMs = 150L
+                        )
+                        Log.i(
+                            "ElectronPerf",
+                            "gesture_scroll dir=$label step=${step + 1}/$count small=$isSmall ok=$stepOk " +
+                                "(${vector.startX.toInt()},${vector.startY.toInt()})->(${vector.endX.toInt()},${vector.endY.toInt()})"
+                        )
+                        // Verify strictly against TYPE_VIEW_SCROLLED so clock ticks / video frames don't fake success
+                        val scrolled = if (stepOk) {
+                            awaitScrollEvent(afterScrollVersion = beforeScrollVer, timeoutMs = 300L)
+                        } else {
+                            false
+                        }
+                        // Fallback to native Accessibility node scroll if gesture failed OR view didn't scroll
+                        if (!stepOk || !scrolled) {
+                            val node = service.findBestScrollableNode(isVertical, scrollNodeAction, w.toInt(), h.toInt())
+                            if (node != null && node.performAction(scrollNodeAction)) {
+                                stepOk = true
+                                usedNodeFallback = true
+                                Log.i("ElectronPerf", "node_scroll_fallback dir=$label step=${step + 1}/$count ok=true")
+                            }
                         }
                     }
                     if (stepOk) {
@@ -1266,6 +2199,8 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             }
 
             if (completed > 0) {
+                val winningMethod = if (usedNodeFallback) "node" else "gesture"
+                SelfHealEngine.recordScrollSuccess(service, targetPkg, winningMethod)
                 val distTag = if (isSmall) " slightly" else ""
                 val suffix = if (completed > 1) " ($completed×)" else ""
                 val modeTag = if (usedNodeFallback) " [node]" else ""
@@ -1322,6 +2257,8 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
                 ?: return@withContext false to "Enable 'Electron AI Touch & Scroll' in Android Accessibility Settings first."
             if (text.isBlank()) return@withContext false to "No text provided to type."
 
+            val typeStart = SystemClock.elapsedRealtime()
+            val targetPkg = service.collectActiveRoots().firstOrNull()?.packageName?.toString().orEmpty()
             var targetNode = service.findBestEditableNode()
             if (targetNode == null) {
                 // Smart fallback: tap a visible Search / Message trigger bar and wait for input field to appear
@@ -1335,12 +2272,14 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
 
             val focused = targetNode
                 ?: run {
-                    recordLog("Type", "FAILED", "No text field found on screen")
+                    val elapsed = SystemClock.elapsedRealtime() - typeStart
+                    recordProof(text, targetPkg, "Type", "FAILED", "No editable field in external app", elapsed, false)
                     return@withContext false to "No text field found on screen. Tap an input or search box first."
                 }
 
             if (isSensitiveNode(focused)) {
-                recordLog("Type", "BLOCKED", "Password/OTP/PIN field protected")
+                val elapsed = SystemClock.elapsedRealtime() - typeStart
+                recordProof(text, targetPkg, "Type", "BLOCKED", "Password/OTP/PIN field protected", elapsed, false)
                 return@withContext false to "Blocked for security: cannot auto-type into password/OTP fields."
             }
 
@@ -1591,28 +2530,26 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
             }
 
         /**
-         * Locks the device screen via GLOBAL_ACTION_LOCK_SCREEN (API 28+), always gated by confirmation.
+         * Locks the device screen immediately with NO extra confirmation:
+         * Prefers Device Admin `lockNow()` when enabled, then falls back to GLOBAL_ACTION_LOCK_SCREEN (API 28+).
          */
-        suspend fun lockScreen(bypassConfirmation: Boolean = false): Pair<Boolean, String> =
+        suspend fun lockScreen(bypassConfirmation: Boolean = true): Pair<Boolean, String> =
             withContext(Dispatchers.Main) {
                 val service = instance
-                    ?: return@withContext false to "Enable 'Electron AI Touch & Scroll' in Android Accessibility Settings first."
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
-                    return@withContext false to "Lock screen requires Android 9 or newer."
+                if (service != null && ElectronDeviceAdminReceiver.isAdminActive(service.applicationContext)) {
+                    val (ok, msg) = ElectronDeviceAdminReceiver.lockNow(service.applicationContext)
+                    recordProof("lock screen", foregroundExternalPackage(), "Lock Screen", if (ok) "OK" else "FAILED", msg, 0L, ok)
+                    if (ok) return@withContext true to msg
                 }
-                if (!bypassConfirmation) {
-                    requestConfirmation(
-                        title = "Lock Screen?",
-                        detail = "Confirm to lock your phone screen now.",
-                        actionName = "Lock Screen"
-                    ) {
-                        lockScreen(bypassConfirmation = true)
-                    }
-                    return@withContext false to "Confirm to lock your screen."
+                if (service == null) {
+                    return@withContext false to "Enable Device Admin or 'Electron AI Touch & Scroll' in Permissions first."
+                }
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+                    return@withContext false to "Lock screen requires Android 9 or newer (or enable Device Admin)."
                 }
                 val ok = service.performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
                 val msg = if (ok) "Screen locked." else "Could not lock screen."
-                recordLog("Lock Screen", if (ok) "OK" else "FAILED", msg)
+                recordProof("lock screen", foregroundExternalPackage(), "Lock Screen", if (ok) "OK" else "FAILED", msg, 0L, ok)
                 ok to msg
             }
 
@@ -1825,31 +2762,39 @@ class ElectronTouchAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * Strictly returns ONLY external foreground application windows.
+     * Always skips Electron AI's own package, TYPE_ACCESSIBILITY_OVERLAY, SystemUI, and IME keyboards
+     * so we never tap or type into our own windows or floating overlays.
+     */
     private fun collectActiveRoots(): List<AccessibilityNodeInfo> {
-        val appRoots = mutableListOf<AccessibilityNodeInfo>()
-        val otherRoots = mutableListOf<AccessibilityNodeInfo>()
+        val externalAppRoots = mutableListOf<AccessibilityNodeInfo>()
         try {
             windows?.forEach { win ->
+                if (win.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY ||
+                    win.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
+                ) {
+                    return@forEach
+                }
+                if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION) return@forEach
                 val r = win.root ?: return@forEach
                 val pkg = r.packageName?.toString().orEmpty()
-                val isApp = win.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
-                    pkg != "com.android.systemui"
-                val target = if (isApp) appRoots else otherRoots
-                if (target.none { it == r } && appRoots.none { it == r }) {
-                    target.add(r)
+                if (pkg.isBlank() || pkg == packageName || pkg == "com.android.systemui") return@forEach
+                if (externalAppRoots.none { it == r }) {
+                    if (win.isActive) externalAppRoots.add(0, r) else externalAppRoots.add(r)
                 }
             }
         } catch (_: Exception) {
         }
         rootInActiveWindow?.let { active ->
             val pkg = active.packageName?.toString().orEmpty()
-            if (pkg != "com.android.systemui" && appRoots.none { it == active }) {
-                appRoots.add(0, active)
-            } else if (appRoots.isEmpty() && otherRoots.none { it == active }) {
-                otherRoots.add(0, active)
+            if (pkg.isNotBlank() && pkg != packageName && pkg != "com.android.systemui" &&
+                externalAppRoots.none { it == active }
+            ) {
+                externalAppRoots.add(0, active)
             }
         }
-        return appRoots + otherRoots
+        return externalAppRoots
     }
 
     private fun findBestScrollableNode(

@@ -88,6 +88,7 @@ import com.example.device.ElectronLiveWallpaperService
 import com.example.device.ElectronScreenShareService
 import com.example.device.ElectronTouchAccessibilityService
 import com.example.device.InstalledAppCache
+import com.example.device.SelfHealEngine
 import com.example.device.ToolExecutionStatus
 import com.example.device.VoiceCommandParser
 import com.example.device.VoiceController
@@ -101,6 +102,7 @@ import com.example.ui.components.ElectronLiveCallFullOverlay
 import com.example.ui.components.ElectronLiveCallMiniBar
 import com.example.ui.components.PermissionHubSnapshot
 import com.example.ui.components.PermissionsHubModal
+import com.example.ui.components.SelfHealHubModal
 import com.example.ui.components.SensitiveActionConfirmationDialog
 import com.example.ui.components.SpinningElectron3DLogo
 import com.example.ui.components.openAppDetailsSettings
@@ -182,6 +184,15 @@ fun ElectronStudioApp(
     var showAccessibilityDisclosure by remember { mutableStateOf(false) }
     var showAppsModal by remember { mutableStateOf(false) }
     var showPermissionsModal by remember { mutableStateOf(false) }
+    var showSelfHealModal by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        SelfHealEngine.init(context)
+    }
+    val selfHealHealth by SelfHealEngine.health.collectAsStateWithLifecycle()
+    val selfHealCorrections by SelfHealEngine.corrections.collectAsStateWithLifecycle()
+    val selfHealStrategies by SelfHealEngine.strategies.collectAsStateWithLifecycle()
+    val selfHealErrorStats by SelfHealEngine.errorStats.collectAsStateWithLifecycle()
+    val selfHealLessons by SelfHealEngine.lessons.collectAsStateWithLifecycle()
     val cachedApps by InstalledAppCache.appsFlow.collectAsStateWithLifecycle()
     val pendingAppDisambiguation by InstalledAppCache.pendingDisambiguation.collectAsStateWithLifecycle()
     var permHubSnapshot by remember { mutableStateOf(PermissionHubSnapshot.read(context)) }
@@ -315,6 +326,12 @@ fun ElectronStudioApp(
     }
 
     val phonePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        permHubSnapshot = PermissionHubSnapshot.read(context)
+    }
+
+    val bluetoothPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ ->
         permHubSnapshot = PermissionHubSnapshot.read(context)
@@ -1337,6 +1354,7 @@ fun ElectronStudioApp(
                 appCount = cachedApps.size,
                 permissionsGrantedCount = permHubSnapshot.grantedCount,
                 permissionsTotalCount = permHubSnapshot.totalCount,
+                selfHealFixedCount = selfHealHealth.totalAutoFixes + selfHealHealth.totalAutoRepairs,
                 onOpenApps = {
                     scope.launch { InstalledAppCache.refreshAsync(context) }
                     showAppsModal = true
@@ -1344,6 +1362,10 @@ fun ElectronStudioApp(
                 onOpenPermissions = {
                     permHubSnapshot = PermissionHubSnapshot.read(context)
                     showPermissionsModal = true
+                },
+                onOpenSelfHeal = {
+                    SelfHealEngine.init(context)
+                    showSelfHealModal = true
                 },
                 onOpenAccessibilitySettings = {
                     skipNextReturnGreeting = true
@@ -1453,15 +1475,151 @@ fun ElectronStudioApp(
                     skipNextReturnGreeting = true
                     phonePermissionLauncher.launch(Manifest.permission.CALL_PHONE)
                 },
-                onOpenAppSettings = {
+                onOpenDeviceAdminSettings = {
                     skipNextReturnGreeting = true
-                    openAppDetailsSettings(context)
+                    com.example.device.SystemControlEngine.openDeviceAdminSettings(context)
                 },
                 onOpenBatterySettings = {
                     skipNextReturnGreeting = true
                     openBatteryOptimizationSettings(context)
                 },
+                onOpenWriteSettings = {
+                    skipNextReturnGreeting = true
+                    com.example.device.SystemControlEngine.openWriteSettings(context)
+                },
+                onOpenDndPolicySettings = {
+                    skipNextReturnGreeting = true
+                    com.example.device.SystemControlEngine.openNotificationPolicySettings(context)
+                },
+                onOpenUsageAccessSettings = {
+                    skipNextReturnGreeting = true
+                    com.example.device.SystemControlEngine.openUsageAccessSettings(context)
+                },
+                onRequestBluetooth = {
+                    skipNextReturnGreeting = true
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        !com.example.device.SystemControlEngine.hasBluetoothConnect(context)
+                    ) {
+                        bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                    } else {
+                        com.example.device.SystemControlEngine.openBluetoothSettings(context)
+                    }
+                },
+                onOpenAppSettings = {
+                    skipNextReturnGreeting = true
+                    openAppDetailsSettings(context)
+                },
+                onRefresh = {
+                    permHubSnapshot = PermissionHubSnapshot.read(context)
+                },
+                onTestLockNow = {
+                    scope.launch {
+                        val (_, msg) = com.example.device.SystemControlEngine.lockScreenNow(context)
+                        snackbarHostState.showSnackbar(msg)
+                    }
+                },
+                onTestPowerMenu = {
+                    showPermissionsModal = false
+                    scope.launch {
+                        val (_, msg) = ElectronTouchAccessibilityService.openPowerMenu()
+                        snackbarHostState.showSnackbar(msg)
+                    }
+                },
+                onTestDndMode = { mode ->
+                    val (_, msg) = com.example.device.SystemControlEngine.setRingerOrDndMode(context, mode)
+                    permHubSnapshot = PermissionHubSnapshot.read(context)
+                    scope.launch { snackbarHostState.showSnackbar(msg) }
+                },
+                onTestBrightness50 = {
+                    val (_, msg) = com.example.device.SystemControlEngine.setBrightnessPercent(context, 50)
+                    scope.launch { snackbarHostState.showSnackbar(msg) }
+                },
                 onDismiss = { showPermissionsModal = false }
+            )
+        }
+
+        if (showSelfHealModal) {
+            SelfHealHubModal(
+                health = selfHealHealth,
+                corrections = selfHealCorrections,
+                strategies = selfHealStrategies,
+                errorStats = selfHealErrorStats,
+                lessons = selfHealLessons,
+                onRepairEngines = {
+                    val ok = ElectronTouchAccessibilityService.repairAssistantEngines()
+                    scope.launch {
+                        snackbarHostState.showSnackbar(
+                            if (ok) "Speech, TTS & Audio engines repaired"
+                            else "Turn ON Accessibility service to repair live engines"
+                        )
+                    }
+                },
+                onFixSuggestion = { target ->
+                    when (target) {
+                        "accessibility" -> {
+                            skipNextReturnGreeting = true
+                            ElectronTouchAccessibilityService.openAccessibilitySettings(context)
+                        }
+                        "write_settings" -> {
+                            skipNextReturnGreeting = true
+                            com.example.device.SystemControlEngine.openWriteSettings(context)
+                        }
+                        "dnd_policy" -> {
+                            skipNextReturnGreeting = true
+                            com.example.device.SystemControlEngine.openNotificationPolicySettings(context)
+                        }
+                        "device_admin" -> {
+                            skipNextReturnGreeting = true
+                            com.example.device.SystemControlEngine.openDeviceAdminSettings(context)
+                        }
+                        "battery" -> {
+                            skipNextReturnGreeting = true
+                            openBatteryOptimizationSettings(context)
+                        }
+                        "overlay" -> {
+                            skipNextReturnGreeting = true
+                            openOverlaySettings(context)
+                        }
+                        "apps" -> {
+                            showSelfHealModal = false
+                            scope.launch { InstalledAppCache.refreshAsync(context) }
+                            showAppsModal = true
+                        }
+                        "grid" -> {
+                            showSelfHealModal = false
+                            val ok = ElectronTouchAccessibilityService.showNumberedGrid()
+                            scope.launch {
+                                snackbarHostState.showSnackbar(
+                                    if (ok) "Numbered grid shown" else "Enable Accessibility first"
+                                )
+                            }
+                        }
+                        else -> {
+                            showSelfHealModal = false
+                            permHubSnapshot = PermissionHubSnapshot.read(context)
+                            showPermissionsModal = true
+                        }
+                    }
+                },
+                onAddCorrection = { wrong, right ->
+                    SelfHealEngine.savePhraseCorrection(context, wrong, right)
+                    scope.launch {
+                        snackbarHostState.showSnackbar("Saved fix: \"$wrong\" → \"$right\"")
+                    }
+                },
+                onRemoveCorrection = { wrong ->
+                    SelfHealEngine.removePhraseCorrection(context, wrong)
+                },
+                onRemoveStrategy = { pkg ->
+                    SelfHealEngine.removeAppStrategy(context, pkg)
+                },
+                onClearHistory = {
+                    SelfHealEngine.clearLessons(context)
+                    scope.launch {
+                        snackbarHostState.showSnackbar("Self-heal history cleared")
+                    }
+                },
+                onDismiss = { showSelfHealModal = false }
             )
         }
 

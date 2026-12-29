@@ -22,6 +22,7 @@ import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Healing
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.OpenInNew
@@ -78,8 +79,10 @@ fun AccessibilityOnboardingSheet(
     appCount: Int = 0,
     permissionsGrantedCount: Int = 0,
     permissionsTotalCount: Int = 6,
+    selfHealFixedCount: Int = 0,
     onOpenApps: () -> Unit = {},
     onOpenPermissions: () -> Unit = {},
+    onOpenSelfHeal: () -> Unit = {},
     onOpenAccessibilitySettings: () -> Unit,
     onToggleFloatingPanel: () -> Unit,
     onToggleAssistantService: () -> Unit = {},
@@ -270,6 +273,39 @@ fun AccessibilityOnboardingSheet(
                 }
             }
 
+            OutlinedButton(
+                onClick = onOpenSelfHeal,
+                border = BorderStroke(
+                    1.dp,
+                    if (selfHealFixedCount > 0) AgentEmerald.copy(alpha = 0.6f)
+                    else ElectricCyan.copy(alpha = 0.55f)
+                ),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = if (selfHealFixedCount > 0) AgentEmerald else ElectricCyan
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("onboarding_open_self_heal_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Healing,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = if (selfHealFixedCount > 0) {
+                        "Self-Heal & Lessons ($selfHealFixedCount fixed)"
+                    } else {
+                        "Self-Heal & Lessons"
+                    },
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+            }
+
             // Floating Control Panel toggle (TYPE_ACCESSIBILITY_OVERLAY)
             Surface(
                 shape = RoundedCornerShape(14.dp),
@@ -304,7 +340,7 @@ fun AccessibilityOnboardingSheet(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "On-screen command box, mic button, quick scroll & STOP (uses Accessibility overlay, no extra permission)",
+                                text = "Non-focusable edge button, mic, media, grid & STOP (uses Accessibility overlay, no extra permission)",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -576,9 +612,9 @@ private fun SafetyBullet(
 @Composable
 private fun ActionLogRow(entry: AccessibilityLogEntry) {
     val badgeColor = when (entry.status) {
-        "OK", "ON", "LOCAL", "FINAL" -> AgentEmerald
-        "CONFIRM", "ASK", "RETRY", "AI" -> StudioAmber
-        "BLOCKED", "FAILED", "STOPPED", "429", "APP_CHECK", "TIMEOUT", "ERROR", "CANCELLED" -> StudioCoral
+        "OK", "ON", "LOCAL", "FINAL", "MEDIA", "GRID", "CALL_PIPE" -> AgentEmerald
+        "CONFIRM", "ASK", "RETRY", "AI", "AUTO" -> StudioAmber
+        "BLOCKED", "FAILED", "STOPPED", "429", "APP_CHECK", "TIMEOUT", "ERROR", "CANCELLED", "UNSUPPORTED" -> StudioCoral
         else -> ElectricCyan
     }
     Row(
@@ -588,7 +624,7 @@ private fun ActionLogRow(entry: AccessibilityLogEntry) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Column(modifier = Modifier.weight(1f)) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = entry.timestamp,
@@ -600,6 +636,28 @@ private fun ActionLogRow(entry: AccessibilityLogEntry) {
                     text = entry.action,
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurface
+                )
+                if (entry.durationMs > 0L) {
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "${entry.durationMs}ms",
+                        style = MonoBadgeStyle,
+                        color = ElectricCyan
+                    )
+                }
+            }
+            if (entry.heardText.isNotBlank() || entry.targetPackage.isNotBlank()) {
+                val proofMeta = buildString {
+                    if (entry.heardText.isNotBlank()) append("\"${entry.heardText}\"")
+                    if (entry.targetPackage.isNotBlank()) {
+                        if (isNotEmpty()) append(" • ")
+                        append(entry.targetPackage)
+                    }
+                }
+                Text(
+                    text = proofMeta,
+                    style = MonoBadgeStyle,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f)
                 )
             }
             Text(

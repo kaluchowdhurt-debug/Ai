@@ -115,7 +115,9 @@ object AutonomousActionEngine {
             "screen.share_stop", "live_call.start", "call.start", "live.start",
             "live_call.end", "call.end", "live.end",
             "keyboard.type", "keyboard.press", "keyboard.shortcut",
-            "device.power_menu", "open_power_menu", "device.lock_screen", "lock_screen" -> false
+            "device.power_menu", "open_power_menu", "device.lock_screen", "lock_screen",
+            "device.ringer_mode", "settings.dnd", "settings.brightness", "settings.screen_timeout",
+            "device.bluetooth_status" -> false
             else -> true
         }
     }
@@ -157,17 +159,57 @@ object AutonomousActionEngine {
                 }
             }
             "device.lock_screen", "lock_screen" -> {
-                if (!ElectronTouchAccessibilityService.isConnected.value) {
-                    accessibilityRequiredResult(action, callbacks)
+                val (ok, detail) = SystemControlEngine.lockScreenNow(context)
+                ToolExecutionResult(
+                    tool = action.tool,
+                    label = action.label,
+                    status = if (ok) ToolExecutionStatus.COMPLETED else ToolExecutionStatus.PERMISSION_REQUIRED,
+                    detail = detail
+                )
+            }
+            "device.ringer_mode", "settings.dnd" -> {
+                val mode = action.params["mode"] ?: "dnd"
+                val (ok, detail) = SystemControlEngine.setRingerOrDndMode(context, mode)
+                ToolExecutionResult(
+                    tool = action.tool,
+                    label = action.label,
+                    status = if (ok) ToolExecutionStatus.COMPLETED else ToolExecutionStatus.PERMISSION_REQUIRED,
+                    detail = detail
+                )
+            }
+            "settings.brightness" -> {
+                val pct = action.params["percent"]?.toIntOrNull()
+                val delta = action.params["delta"]?.toIntOrNull()
+                val (ok, detail) = if (pct != null) {
+                    SystemControlEngine.setBrightnessPercent(context, pct)
                 } else {
-                    val (ok, detail) = ElectronTouchAccessibilityService.lockScreen()
-                    ToolExecutionResult(
-                        tool = action.tool,
-                        label = action.label,
-                        status = if (ok) ToolExecutionStatus.COMPLETED else ToolExecutionStatus.CONFIRMATION_REQUIRED,
-                        detail = detail
-                    )
+                    SystemControlEngine.adjustBrightness(context, delta ?: 20)
                 }
+                ToolExecutionResult(
+                    tool = action.tool,
+                    label = action.label,
+                    status = if (ok) ToolExecutionStatus.COMPLETED else ToolExecutionStatus.PERMISSION_REQUIRED,
+                    detail = detail
+                )
+            }
+            "settings.screen_timeout" -> {
+                val secs = action.params["seconds"]?.toIntOrNull() ?: 60
+                val (ok, detail) = SystemControlEngine.setScreenTimeoutSeconds(context, secs)
+                ToolExecutionResult(
+                    tool = action.tool,
+                    label = action.label,
+                    status = if (ok) ToolExecutionStatus.COMPLETED else ToolExecutionStatus.PERMISSION_REQUIRED,
+                    detail = detail
+                )
+            }
+            "device.bluetooth_status" -> {
+                val status = SystemControlEngine.getBluetoothAudioStatus(context)
+                ToolExecutionResult(
+                    tool = action.tool,
+                    label = action.label,
+                    status = ToolExecutionStatus.COMPLETED,
+                    detail = "Bluetooth audio: $status"
+                )
             }
 
             // Clipboard & Share

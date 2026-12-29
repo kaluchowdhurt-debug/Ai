@@ -25,6 +25,16 @@ object FastLocalCommandMatcher {
         data class TypeText(val text: String) : LocalMatch
         data class CallContact(val target: String) : LocalMatch
         data class PowerAction(val kind: String) : LocalMatch // "power_menu" or "lock"
+        data class MediaAction(val action: String) : LocalMatch // "play", "pause", "next", "previous"
+        data class ContinuousScroll(val direction: String) : LocalMatch // "down" or "up"
+        data object StopCommand : LocalMatch
+        data object WakeCommandMode : LocalMatch
+        data object GridShow : LocalMatch
+        data object GridHide : LocalMatch
+        data class GridTapCell(val number: Int) : LocalMatch
+        data class RingerMode(val mode: String) : LocalMatch // "silent", "vibrate", "normal", "dnd", "dnd_off"
+        data class Brightness(val percent: Int? = null, val delta: Int? = null) : LocalMatch
+        data class ScreenTimeout(val seconds: Int) : LocalMatch
     }
 
     private val MULTI_STEP_TOKENS = listOf(
@@ -56,6 +66,58 @@ object FastLocalCommandMatcher {
     private val SCROLL_RIGHT_EXACT = setOf(
         "scroll right", "right", "daye", "daaye", "daye scroll", "daaye scroll",
         "daye scroll karo", "daaye scroll karo", "दाएं", "दाएं स्क्रॉल", "दाएं स्क्रॉल करो"
+    )
+
+    private val CONTINUOUS_SCROLL_DOWN_EXACT = setOf(
+        "scroll karte raho", "neeche scroll karte raho", "niche scroll karte raho",
+        "scroll down continuously", "keep scrolling", "keep scrolling down",
+        "auto scroll", "auto scroll down", "lagatar scroll karo", "lagatar neeche scroll",
+        "स्क्रॉल करते रहो", "नीचे स्क्रॉल करते रहो", "लगातार स्क्रॉल करो"
+    )
+
+    private val CONTINUOUS_SCROLL_UP_EXACT = setOf(
+        "upar scroll karte raho", "oopar scroll karte raho", "keep scrolling up",
+        "scroll up continuously", "auto scroll up", "ऊपर स्क्रॉल करते रहो"
+    )
+
+    private val STOP_EXACT = setOf(
+        "ruko", "ruk jao", "ruk", "stop", "bas", "bas karo", "band karo",
+        "stop scrolling", "scroll band karo", "रुको", "रुक जाओ", "स्टॉप", "बस करो"
+    )
+
+    private val WAKE_MODE_EXACT = setOf(
+        "suno phone", "suno", "phone suno", "hey phone", "listen phone",
+        "command mode", "सुनो फोन", "सुनो फ़ोन", "फोन सुनो"
+    )
+
+    private val GRID_SHOW_EXACT = setOf(
+        "grid dikhao", "show grid", "grid open karo", "open grid", "number grid",
+        "number dikhao", "grid", "ग्रिड दिखाओ", "ग्रिड खोलो", "नंबर ग्रिड"
+    )
+
+    private val GRID_HIDE_EXACT = setOf(
+        "grid band karo", "hide grid", "close grid", "remove grid", "grid hatao",
+        "ग्रिड बंद करो", "ग्रिड हटाओ"
+    )
+
+    private val MEDIA_PLAY_EXACT = setOf(
+        "play", "play video", "play music", "resume", "chalao", "video chalao",
+        "gana chalao", "play karo", "प्ले", "प्ले करो", "चलाओ", "वीडियो चलाओ"
+    )
+
+    private val MEDIA_PAUSE_EXACT = setOf(
+        "pause", "pause video", "pause music", "roko", "video roko", "pause karo",
+        "पॉज", "पॉज़", "पॉज करो", "रोको", "वीडियो रोको"
+    )
+
+    private val MEDIA_NEXT_EXACT = setOf(
+        "next", "next video", "next song", "skip", "agla", "agla video", "agla gana",
+        "next karo", "नेक्स्ट", "अगला", "अगला वीडियो", "अगला गाना"
+    )
+
+    private val MEDIA_PREV_EXACT = setOf(
+        "previous", "prev", "previous video", "previous song", "pichla", "pichhla",
+        "pichla video", "pichhla video", "pichla gana", "पिछला", "पिछला वीडियो", "पिछला गाना"
     )
 
     private val BACK_EXACT = setOf(
@@ -107,18 +169,117 @@ object FastLocalCommandMatcher {
         "स्क्रीन लॉक", "स्क्रीन लॉक करो", "फोन लॉक करो", "मोबाइल लॉक करो"
     )
 
+    private val DND_ON_EXACT = setOf(
+        "dnd", "dnd on", "do not disturb", "do not disturb on", "turn on dnd",
+        "dnd on karo", "dnd chalu karo", "disturb mat karo", "डीएनडी ऑन", "डीएनडी चालू करो"
+    )
+
+    private val DND_OFF_EXACT = setOf(
+        "dnd off", "do not disturb off", "turn off dnd", "dnd band karo",
+        "डीएनडी बंद करो", "डीएनडी ऑफ"
+    )
+
+    private val SILENT_EXACT = setOf(
+        "silent", "silent mode", "phone silent", "phone silent karo", "mute phone",
+        "mute ringer", "silent karo", "silent kar do", "साइलेंट", "साइलेंट मोड", "फोन साइलेंट करो"
+    )
+
+    private val VIBRATE_EXACT = setOf(
+        "vibrate", "vibrate mode", "vibration mode", "phone vibrate karo", "vibrate karo",
+        "वाइब्रेट", "वाइब्रेट मोड"
+    )
+
+    private val NORMAL_RING_EXACT = setOf(
+        "normal mode", "ring mode", "sound on", "unmute phone", "unmute ringer",
+        "normal ring", "ring on", "general mode", "normal karo", "सामान्य मोड", "रिंग चालू करो"
+    )
+
+    private val BRIGHTNESS_UP_EXACT = setOf(
+        "brightness up", "increase brightness", "brighter", "brightness badhao",
+        "light badhao", "screen bright karo", "ब्राइटनेस बढ़ाओ"
+    )
+
+    private val BRIGHTNESS_DOWN_EXACT = setOf(
+        "brightness down", "decrease brightness", "dim screen", "darker",
+        "brightness kam karo", "light kam karo", "ब्राइटनेस कम करो"
+    )
+
     private val WORD_NUMBER_MAP = mapOf(
         "ek" to 1, "one" to 1, "एक" to 1, "once" to 1,
         "do" to 2, "two" to 2, "दो" to 2, "twice" to 2,
         "teen" to 3, "tin" to 3, "three" to 3, "तीन" to 3, "thrice" to 3,
         "char" to 4, "chaar" to 4, "four" to 4, "चार" to 4,
         "paanch" to 5, "panch" to 5, "five" to 5, "पांच" to 5, "पाँच" to 5,
-        "chhe" to 6, "six" to 6, "छह" to 6,
+        "chhe" to 6, "che" to 6, "six" to 6, "छह" to 6, "छः" to 6,
         "saat" to 7, "seven" to 7, "सात" to 7,
-        "aath" to 8, "eight" to 8, "आठ" to 8
+        "aath" to 8, "eight" to 8, "आठ" to 8,
+        "nau" to 9, "nine" to 9, "नौ" to 9,
+        "das" to 10, "ten" to 10, "दस" to 10,
+        "gyarah" to 11, "eleven" to 11, "ग्यारह" to 11,
+        "barah" to 12, "baarah" to 12, "twelve" to 12, "बारह" to 12,
+        "terah" to 13, "thirteen" to 13, "तेरह" to 13,
+        "chaudah" to 14, "fourteen" to 14, "चौदह" to 14,
+        "pandrah" to 15, "fifteen" to 15, "पंद्रह" to 15,
+        "solah" to 16, "sixteen" to 16, "सोलह" to 16,
+        "satrah" to 17, "seventeen" to 17, "सत्रह" to 17,
+        "atharah" to 18, "eighteen" to 18, "अठारह" to 18,
+        "unnis" to 19, "nineteen" to 19, "उन्नीस" to 19,
+        "bees" to 20, "twenty" to 20, "बीस" to 20,
+        "ikkis" to 21, "twenty one" to 21, "इक्कीस" to 21,
+        "bais" to 22, "twenty two" to 22, "बाईस" to 22,
+        "teis" to 23, "twenty three" to 23, "तेईस" to 23,
+        "chaubis" to 24, "twenty four" to 24, "चौबीस" to 24
     )
 
-    fun matchExact(rawInput: String): LocalMatch? {
+    fun parseGridNumber(rawInput: String, maxCell: Int = 24): Int? {
+        val norm = InstalledAppCache.normalizeText(rawInput)
+            .replace(Regex("^(number|tap|click|cell|press|नंबर|टैप)\\s+"), "")
+            .replace(Regex("\\s+(number|tap|click|par tap karo|par click karo|दबाओ|टैप करो)$"), "")
+            .trim()
+        if (norm.isEmpty()) return null
+        norm.toIntOrNull()?.let { if (it in 1..maxCell) return it }
+        WORD_NUMBER_MAP[norm]?.let { if (it in 1..maxCell) return it }
+        return null
+    }
+
+    /**
+     * Ultra-fast matcher safe to fire immediately on SpeechRecognizer PARTIAL results:
+     * scroll, continuous scroll, stop ("ruko"), back, home, play, pause, next, previous,
+     * "Suno phone", "Grid dikhao", "Grid band karo", and grid cell numbers (when grid visible).
+     * Never matches open_app, type, call, or multi-step phrases on partial hypotheses.
+     */
+    fun matchInstantPartial(rawInput: String, gridVisible: Boolean = false): LocalMatch? {
+        val cleaned = InstalledAppCache.normalizeText(rawInput)
+        if (cleaned.isEmpty()) return null
+        val padded = " $cleaned "
+        if (rawInput.contains(',') || MULTI_STEP_TOKENS.any { padded.contains(it) }) return null
+
+        if (cleaned in STOP_EXACT) return LocalMatch.StopCommand
+        if (cleaned in WAKE_MODE_EXACT) return LocalMatch.WakeCommandMode
+        if (cleaned in GRID_HIDE_EXACT) return LocalMatch.GridHide
+        if (cleaned in GRID_SHOW_EXACT) return LocalMatch.GridShow
+        if (gridVisible) {
+            parseGridNumber(cleaned)?.let { return LocalMatch.GridTapCell(it) }
+        }
+        if (cleaned in CONTINUOUS_SCROLL_DOWN_EXACT) return LocalMatch.ContinuousScroll("down")
+        if (cleaned in CONTINUOUS_SCROLL_UP_EXACT) return LocalMatch.ContinuousScroll("up")
+        if (cleaned in BACK_EXACT) return LocalMatch.Navigate("back")
+        if (cleaned in HOME_EXACT) return LocalMatch.Navigate("home")
+        if (cleaned in MEDIA_PLAY_EXACT) return LocalMatch.MediaAction("play")
+        if (cleaned in MEDIA_PAUSE_EXACT) return LocalMatch.MediaAction("pause")
+        if (cleaned in MEDIA_NEXT_EXACT) return LocalMatch.MediaAction("next")
+        if (cleaned in MEDIA_PREV_EXACT) return LocalMatch.MediaAction("previous")
+        if (cleaned in LOCK_SCREEN_EXACT) return LocalMatch.PowerAction("lock")
+        if (cleaned in DND_ON_EXACT) return LocalMatch.RingerMode("dnd")
+        if (cleaned in DND_OFF_EXACT) return LocalMatch.RingerMode("dnd_off")
+        if (cleaned in SILENT_EXACT) return LocalMatch.RingerMode("silent")
+        if (cleaned in VIBRATE_EXACT) return LocalMatch.RingerMode("vibrate")
+        if (cleaned in NORMAL_RING_EXACT) return LocalMatch.RingerMode("normal")
+        matchScrollCommand(cleaned)?.let { return it }
+        return null
+    }
+
+    fun matchExact(rawInput: String, gridVisible: Boolean = false): LocalMatch? {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) return null
 
@@ -131,12 +292,32 @@ object FastLocalCommandMatcher {
             return null
         }
 
-        // 1. Exact navigation & power commands
+        // 1. Instant wake, stop, grid, continuous scroll, media, navigation & power commands
+        if (cleanedLower in STOP_EXACT) return LocalMatch.StopCommand
+        if (cleanedLower in WAKE_MODE_EXACT) return LocalMatch.WakeCommandMode
+        if (cleanedLower in GRID_HIDE_EXACT) return LocalMatch.GridHide
+        if (cleanedLower in GRID_SHOW_EXACT) return LocalMatch.GridShow
+        if (gridVisible) {
+            parseGridNumber(cleanedLower)?.let { return LocalMatch.GridTapCell(it) }
+        }
+        if (cleanedLower in CONTINUOUS_SCROLL_DOWN_EXACT) return LocalMatch.ContinuousScroll("down")
+        if (cleanedLower in CONTINUOUS_SCROLL_UP_EXACT) return LocalMatch.ContinuousScroll("up")
+        if (cleanedLower in MEDIA_PLAY_EXACT) return LocalMatch.MediaAction("play")
+        if (cleanedLower in MEDIA_PAUSE_EXACT) return LocalMatch.MediaAction("pause")
+        if (cleanedLower in MEDIA_NEXT_EXACT) return LocalMatch.MediaAction("next")
+        if (cleanedLower in MEDIA_PREV_EXACT) return LocalMatch.MediaAction("previous")
         if (cleanedLower in BACK_EXACT) return LocalMatch.Navigate("back")
         if (cleanedLower in HOME_EXACT) return LocalMatch.Navigate("home")
         if (cleanedLower in RECENTS_EXACT) return LocalMatch.Navigate("recents")
         if (cleanedLower in POWER_MENU_EXACT) return LocalMatch.PowerAction("power_menu")
         if (cleanedLower in LOCK_SCREEN_EXACT) return LocalMatch.PowerAction("lock")
+        if (cleanedLower in DND_ON_EXACT) return LocalMatch.RingerMode("dnd")
+        if (cleanedLower in DND_OFF_EXACT) return LocalMatch.RingerMode("dnd_off")
+        if (cleanedLower in SILENT_EXACT) return LocalMatch.RingerMode("silent")
+        if (cleanedLower in VIBRATE_EXACT) return LocalMatch.RingerMode("vibrate")
+        if (cleanedLower in NORMAL_RING_EXACT) return LocalMatch.RingerMode("normal")
+        matchBrightnessCommand(cleanedLower)?.let { return it }
+        matchScreenTimeoutCommand(cleanedLower)?.let { return it }
 
         // 2. Exact scroll commands (with optional "thoda" = half distance and "<N> baar" = repeat count)
         matchScrollCommand(cleanedLower)?.let { return it }
@@ -275,6 +456,41 @@ object FastLocalCommandMatcher {
             .trim()
         if (cleaned.isBlank() || cleaned.split(' ').size > 4) return null
         return cleaned
+    }
+
+    private fun matchBrightnessCommand(cleanedLower: String): LocalMatch.Brightness? {
+        if (cleanedLower in BRIGHTNESS_UP_EXACT) return LocalMatch.Brightness(delta = 20)
+        if (cleanedLower in BRIGHTNESS_DOWN_EXACT) return LocalMatch.Brightness(delta = -20)
+        if (cleanedLower == "full brightness" || cleanedLower == "max brightness" || cleanedLower == "brightness full") {
+            return LocalMatch.Brightness(percent = 100)
+        }
+        if (cleanedLower == "low brightness" || cleanedLower == "min brightness" || cleanedLower == "brightness low") {
+            return LocalMatch.Brightness(percent = 15)
+        }
+        val pctRegex = Regex("^(?:set\\s+)?(?:screen\\s+)?brightness(?:\\s+to|\\s+at)?\\s+(\\d{1,3})\\s*(?:percent|pct|%)?(?:\\s+karo|\\s+kar\\s+do)?$")
+        pctRegex.find(cleanedLower)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { pct ->
+            if (pct in 1..100) return LocalMatch.Brightness(percent = pct)
+        }
+        val reverseRegex = Regex("^(\\d{1,3})\\s*(?:percent|pct|%)?\\s+brightness(?:\\s+karo|\\s+kar\\s+do)?$")
+        reverseRegex.find(cleanedLower)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { pct ->
+            if (pct in 1..100) return LocalMatch.Brightness(percent = pct)
+        }
+        return null
+    }
+
+    private fun matchScreenTimeoutCommand(cleanedLower: String): LocalMatch.ScreenTimeout? {
+        if (!cleanedLower.contains("timeout") && !cleanedLower.contains("screen off") && !cleanedLower.contains("screen time")) {
+            return null
+        }
+        val minRegex = Regex("(\\d{1,2})\\s*(?:minute|minutes|min|m|मिनट)\\b")
+        minRegex.find(cleanedLower)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { mins ->
+            if (mins in 1..30) return LocalMatch.ScreenTimeout(seconds = mins * 60)
+        }
+        val secRegex = Regex("(\\d{2,4})\\s*(?:second|seconds|sec|s|सेकंड)\\b")
+        secRegex.find(cleanedLower)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { secs ->
+            if (secs in 15..1800) return LocalMatch.ScreenTimeout(seconds = secs)
+        }
+        return null
     }
 
     private fun looksLikeMultiClause(payload: String): Boolean {

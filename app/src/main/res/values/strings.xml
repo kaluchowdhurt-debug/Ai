@@ -29,4 +29,6 @@
     <string name="live_wallpaper_description">Rotating 3D holographic Electron AI atom logo for your mobile home screen.</string>
     <string name="accessibility_service_label">Electron AI Touch &amp; Scroll</string>
     <string name="accessibility_service_description">Allows Electron AI to perform hands-free screen taps, scrolling, swiping, and navigation only when you command it. Never reads passwords or OTPs.</string>
+    <string name="device_admin_label">Electron AI Quick Lock</string>
+    <string name="device_admin_description">Allows Electron AI to lock your screen instantly on command. No data wipe or password access is requested.</string>
 </resources>

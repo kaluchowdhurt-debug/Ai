@@ -518,7 +518,7 @@ class ElectronBackgroundService : Service() {
                     null
                 }
                 if (localFastMatch != null) {
-                    val fastAction = when (localFastMatch) {
+                    val fastAction: AgentToolAction? = when (localFastMatch) {
                         is FastLocalCommandMatcher.LocalMatch.OpenApp ->
                             AgentToolAction("app.open", "Open ${localFastMatch.appName}", mapOf("name" to localFastMatch.appName))
                         is FastLocalCommandMatcher.LocalMatch.Scroll ->
@@ -543,19 +543,88 @@ class ElectronBackgroundService : Service() {
                             } else {
                                 AgentToolAction("device.power_menu", "Open Power Menu", emptyMap())
                             }
+                        is FastLocalCommandMatcher.LocalMatch.MediaAction -> {
+                            val (_, detail) = ElectronTouchAccessibilityService.dispatchMediaKey(localFastMatch.action)
+                            executedLocalDirect = true
+                            directFeedback = detail
+                            null
+                        }
+                        is FastLocalCommandMatcher.LocalMatch.ContinuousScroll -> {
+                            val ok = ElectronTouchAccessibilityService.startContinuousScroll(localFastMatch.direction)
+                            executedLocalDirect = true
+                            directFeedback = if (ok) "Auto-scrolling ${localFastMatch.direction}. Say ruko to stop." else "Accessibility service is OFF."
+                            null
+                        }
+                        is FastLocalCommandMatcher.LocalMatch.StopCommand -> {
+                            ElectronTouchAccessibilityService.stopAllActions()
+                            executedLocalDirect = true
+                            directFeedback = "Stopped."
+                            null
+                        }
+                        is FastLocalCommandMatcher.LocalMatch.WakeCommandMode -> {
+                            ElectronTouchAccessibilityService.enterCommandMode(30)
+                            executedLocalDirect = true
+                            directFeedback = "Command mode active for 30 seconds."
+                            null
+                        }
+                        is FastLocalCommandMatcher.LocalMatch.GridShow -> {
+                            val ok = ElectronTouchAccessibilityService.showNumberedGrid()
+                            executedLocalDirect = true
+                            directFeedback = if (ok) "Numbered grid shown." else "Accessibility service is OFF."
+                            null
+                        }
+                        is FastLocalCommandMatcher.LocalMatch.GridHide -> {
+                            ElectronTouchAccessibilityService.hideNumberedGrid()
+                            executedLocalDirect = true
+                            directFeedback = "Grid hidden."
+                            null
+                        }
+                        is FastLocalCommandMatcher.LocalMatch.GridTapCell -> {
+                            executedLocalDirect = true
+                            directFeedback = "Say the grid number while the floating mic is active."
+                            null
+                        }
+                        is FastLocalCommandMatcher.LocalMatch.RingerMode -> {
+                            val (_, detail) = SystemControlEngine.setRingerOrDndMode(applicationContext, localFastMatch.mode)
+                            executedLocalDirect = true
+                            directFeedback = detail
+                            null
+                        }
+                        is FastLocalCommandMatcher.LocalMatch.Brightness -> {
+                            val (_, detail) = if (localFastMatch.percent != null) {
+                                SystemControlEngine.setBrightnessPercent(applicationContext, localFastMatch.percent)
+                            } else {
+                                SystemControlEngine.adjustBrightness(applicationContext, localFastMatch.delta ?: 20)
+                            }
+                            executedLocalDirect = true
+                            directFeedback = detail
+                            null
+                        }
+                        is FastLocalCommandMatcher.LocalMatch.ScreenTimeout -> {
+                            val (_, detail) = SystemControlEngine.setScreenTimeoutSeconds(applicationContext, localFastMatch.seconds)
+                            executedLocalDirect = true
+                            directFeedback = detail
+                            null
+                        }
                     }
-                    try {
-                        val execRes = AutonomousActionEngine.execute(applicationContext, fastAction, serviceActionCallbacks)
-                        executedLocalDirect = true
-                        directFeedback = execRes.detail
-                        ElectronTouchAccessibilityService.recordLog(
-                            "LiveCall",
-                            if (execRes.success) "OK" else execRes.status.badgeText,
-                            execRes.detail
-                        )
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Direct fast action failed in live call: ${fastAction.tool}", e)
-                        directFeedback = e.localizedMessage ?: "Action failed."
+                    if (fastAction != null) {
+                        try {
+                            val execRes = AutonomousActionEngine.execute(applicationContext, fastAction, serviceActionCallbacks)
+                            executedLocalDirect = true
+                            directFeedback = execRes.detail
+                            ElectronTouchAccessibilityService.recordProof(
+                                heardTranscript,
+                                ElectronTouchAccessibilityService.foregroundExternalPackage(),
+                                "LiveCall ${fastAction.tool}",
+                                if (execRes.success) "OK" else execRes.status.badgeText,
+                                execRes.detail,
+                                0L,
+                                execRes.success
+                            )
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Direct fast action failed in live call: ${fastAction.tool}", e)
+                            directFeedback = e.localizedMessage ?: "Action failed."
+                        }
                     }
                 }
 
